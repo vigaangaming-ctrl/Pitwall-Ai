@@ -16,7 +16,23 @@ CREATE TABLE IF NOT EXISTS public.races (
         CHECK (status IN ('UPCOMING', 'LIVE', 'COMPLETED'))
 );
 
--- 2) user_strategies
+-- 2) pre-ingested FastF1 session models for Supabase-first race loading
+CREATE TABLE IF NOT EXISTS public.race_sessions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    race_id UUID NOT NULL REFERENCES public.races(id) ON DELETE CASCADE,
+    season INT NOT NULL,
+    round_number INT NOT NULL,
+    grand_prix TEXT NOT NULL,
+    race_key TEXT NOT NULL,
+    country TEXT,
+    session_type TEXT NOT NULL DEFAULT 'R',
+    session_data JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (season, round_number)
+);
+
+-- 3) user_strategies
 CREATE TABLE IF NOT EXISTS public.user_strategies (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -27,7 +43,7 @@ CREATE TABLE IF NOT EXISTS public.user_strategies (
     submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 3) simulation_results
+-- 4) simulation_results
 CREATE TABLE IF NOT EXISTS public.simulation_results (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     strategy_id UUID NOT NULL UNIQUE REFERENCES public.user_strategies(id) ON DELETE CASCADE,
@@ -44,6 +60,10 @@ CREATE TABLE IF NOT EXISTS public.simulation_results (
 -- Optional helpful indexes
 CREATE INDEX IF NOT EXISTS idx_races_season_round
     ON public.races(season, round_number);
+CREATE INDEX IF NOT EXISTS idx_race_sessions_season_round
+    ON public.race_sessions(season, round_number);
+CREATE INDEX IF NOT EXISTS idx_race_sessions_race_key
+    ON public.race_sessions(season, race_key);
 
 CREATE INDEX IF NOT EXISTS idx_user_strategies_user_id
     ON public.user_strategies(user_id);
@@ -53,31 +73,43 @@ CREATE INDEX IF NOT EXISTS idx_user_strategies_race_id
 
 -- Basic RLS setup
 ALTER TABLE public.races ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.race_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_strategies ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.simulation_results ENABLE ROW LEVEL SECURITY;
 
 -- Public read access for race metadata and associated strategy/simulation records
+DROP POLICY IF EXISTS "races_read_policy" ON public.races;
 CREATE POLICY "races_read_policy"
     ON public.races
     FOR SELECT
     USING (true);
 
+DROP POLICY IF EXISTS "race_sessions_read_policy" ON public.race_sessions;
+CREATE POLICY "race_sessions_read_policy"
+    ON public.race_sessions
+    FOR SELECT
+    USING (true);
+
+DROP POLICY IF EXISTS "user_strategies_read_policy" ON public.user_strategies;
 CREATE POLICY "user_strategies_read_policy"
     ON public.user_strategies
     FOR SELECT
     USING (true);
 
+DROP POLICY IF EXISTS "simulation_results_read_policy" ON public.simulation_results;
 CREATE POLICY "simulation_results_read_policy"
     ON public.simulation_results
     FOR SELECT
     USING (true);
 
 -- Optional: restrict writes to authenticated users only
+DROP POLICY IF EXISTS "user_strategies_insert_policy" ON public.user_strategies;
 CREATE POLICY "user_strategies_insert_policy"
     ON public.user_strategies
     FOR INSERT
     WITH CHECK (auth.uid() = user_id);
 
+DROP POLICY IF EXISTS "simulation_results_insert_policy" ON public.simulation_results;
 CREATE POLICY "simulation_results_insert_policy"
     ON public.simulation_results
     FOR INSERT
@@ -87,3 +119,9 @@ CREATE POLICY "simulation_results_insert_policy"
         WHERE us.id = strategy_id
           AND us.user_id = auth.uid()
     ));
+
+GRANT SELECT ON public.race_sessions TO anon, authenticated, service_role;
+GRANT ALL ON public.race_sessions TO service_role;
+GRANT ALL ON public.races TO service_role;
+
+NOTIFY pgrst, 'reload schema';

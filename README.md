@@ -19,6 +19,8 @@ Pitwall AI loads historical race sessions, lets you alter a driver's tyre and pi
 ```text
 Next.js frontend  ── HTTP / WebSocket ──>  FastAPI backend
                                              │
+                              Supabase session cache (first)
+                                             │
                                       Race-data pipeline
                                              │
                                    FastF1 session/cache
@@ -28,6 +30,7 @@ Next.js frontend  ── HTTP / WebSocket ──>  FastAPI backend
 
 - **Frontend:** Next.js, React, TypeScript, and Tailwind CSS in `frontend/`.
 - **API and orchestration:** FastAPI routes and session loading in `backend/`.
+- **Session cache:** pre-ingested race models in Supabase, with FastF1 as the local/cache-miss fallback.
 - **Race-data pipeline and models:** FastF1 parsing, calibration, simulation, and tyre configuration in `engine/`.
 - **Validation:** regression tests in `tests/`; cached multi-race backtest and published scorecards in `scripts/` and `reports/`.
 
@@ -73,6 +76,19 @@ python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 The API health endpoint is `http://127.0.0.1:8000/api/health`.
+
+### Pre-ingest race sessions to Supabase
+
+Apply [`supabase_migration.sql`](supabase_migration.sql) to the Supabase project, then set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in the repository `.env` file. `SUPABASE_KEY` is accepted as a fallback for existing deployments.
+
+Upload one race or every completed race session present in the local `f1_cache/`:
+
+```powershell
+python scripts\ingest_to_supabase.py --year 2024 --race "Bahrain Grand Prix"
+python scripts\ingest_to_supabase.py --from-cache
+```
+
+Ingestion loads race laps and weather without car or position telemetry. Session reads and race listings use Supabase first, then fall back to FastF1 when a session has not been ingested.
 
 ### Start the Next.js frontend
 

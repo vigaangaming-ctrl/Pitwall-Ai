@@ -39,6 +39,11 @@ from engine.simulator import (
 from engine.tyre_config import get_tyre_windows
 
 
+@pytest.fixture(autouse=True)
+def disable_supabase_session_cache_in_unit_tests(monkeypatch) -> None:
+    monkeypatch.setattr(backend_main, "_load_supabase_session_model", lambda *_args, **_kwargs: None)
+
+
 def test_build_driver_map_uses_result_rows_for_each_driver() -> None:
     results = pd.DataFrame(
         [

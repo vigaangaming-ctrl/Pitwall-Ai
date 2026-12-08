@@ -20,6 +20,8 @@ from starlette.responses import JSONResponse
 
 from backend.radio_synthesizer import generate_radio_message
 from engine.post_race_pipeline import process_completed_race
+from engine.session_cache import normalize_race_key
+from engine.supabase_config import normalize_supabase_url
 from engine.simulator import (
     build_field_cum_times_by_lap,
     build_rival_traffic_data,
@@ -37,7 +39,7 @@ fastf1.Cache.enable_cache("f1_cache")
 ALLOWED_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY")
 SUPABASE_USER_ID = os.getenv("SUPABASE_USER_ID")
 
 supabase_client: Client | None = None
@@ -67,15 +69,116 @@ def _get_supabase_client() -> Client | None:
         return supabase_client
 
     if not SUPABASE_URL or not SUPABASE_KEY:
-        logger.warning("Supabase configuration is missing; set SUPABASE_URL and SUPABASE_KEY in the environment.")
+        logger.warning("Supabase configuration is missing; set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY or SUPABASE_KEY in the environment.")
         return None
 
     try:
-        supabase_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+        supabase_client = create_client(
+            normalize_supabase_url(SUPABASE_URL),
+            SUPABASE_KEY,
+        )
         return supabase_client
     except Exception:
         logger.exception("Failed to initialize Supabase client")
         return None
+
+
+def _load_supabase_session_model(year: int, grand_prix: str) -> dict[str, Any] | None:
+    client = _resolve_supabase_client()
+    if client is None:
+        return None
+
+    try:
+        response = (
+            client.table("race_sessions")
+            .select("session_data")
+            .eq("season", year)
+            .eq("race_key", normalize_race_key(grand_prix))
+            .limit(1)
+            .execute()
+        )
+    except Exception as exc:
+        logger.exception("Supabase session lookup failed for %s %s", year, grand_prix)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Supabase session lookup failed: {exc}",
+        ) from exc
+
+    rows = getattr(response, "data", None) or []
+    if not rows:
+        return None
+
+    model = rows[0].get("session_data")
+    if isinstance(model, str):
+        try:
+            model = json.loads(model)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Supabase returned invalid session JSON: {exc}",
+            ) from exc
+    if not isinstance(model, dict):
+        raise HTTPException(
+            status_code=502,
+            detail="Supabase returned a race session without a valid session_data object.",
+        )
+    return model
+
+
+def _prepare_cached_session_model(
+    cached_model: dict[str, Any],
+    target_driver_number: int | None = None,
+    target_driver_code: str | None = None,
+) -> dict[str, Any]:
+    model = copy.deepcopy(cached_model)
+    if target_driver_number is None and not target_driver_code:
+        return model
+
+    requested_code = target_driver_code.strip().upper() if target_driver_code else None
+    selected_summary = next(
+        (
+            entry for entry in model.get("race_summary", []) or []
+            if (
+                target_driver_number is not None
+                and str(entry.get("driver_number")) == str(target_driver_number)
+            )
+            or (
+                requested_code
+                and str(entry.get("driver_name") or "").strip().upper() == requested_code
+            )
+        ),
+        None,
+    )
+    if selected_summary is None:
+        identifier = target_driver_code or target_driver_number
+        raise HTTPException(
+            status_code=404,
+            detail=f"Driver {identifier} was not found in the cached race session.",
+        )
+
+    driver_number = int(selected_summary["driver_number"])
+    driver = (model.get("drivers") or {}).get(str(driver_number), {})
+    strategy = selected_summary.get("strategy") or {}
+    model.update({
+        "target_driver": str(
+            selected_summary.get("driver_name")
+            or driver.get("driver_name")
+            or f"Driver {driver_number}"
+        ),
+        "target_driver_number": driver_number,
+        "target_driver_is_dnf": bool(selected_summary.get("is_dnf", False)),
+        "target_driver_dnf_lap": selected_summary.get("dnf_lap"),
+        "target_driver_total_time_seconds": (
+            selected_summary.get("driver_clean_race_time_seconds")
+            or selected_summary.get("total_time_seconds")
+        ),
+        "team_name": driver.get("team_name", "Official Team"),
+        "driver_actual_strategy": strategy.get("stints", []),
+        "driver_lap_baseline": (model.get("driver_lap_baselines") or {}).get(
+            str(driver_number), []
+        ),
+    })
+    return model
 
 
 class PitStop(BaseModel):
@@ -576,17 +679,24 @@ def health() -> dict[str, str]:
 def load_session_model(payload: SessionLoadRequest) -> dict[str, Any]:
     global ACTIVE_RACE_MODEL
 
-    try:
-        model = process_completed_race(
-            year=payload.year,
-            round_or_gp=payload.grand_prix,
+    model = _load_supabase_session_model(payload.year, payload.grand_prix)
+    if model is not None:
+        model = _prepare_cached_session_model(
+            model,
             target_driver_number=payload.target_driver_number,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.exception("Failed to load session %s %s", payload.year, payload.grand_prix)
-        raise HTTPException(status_code=502, detail=f"Unable to load telemetry for {payload.grand_prix} {payload.year}.") from exc
+    else:
+        try:
+            model = process_completed_race(
+                year=payload.year,
+                round_or_gp=payload.grand_prix,
+                target_driver_number=payload.target_driver_number,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to load session %s %s", payload.year, payload.grand_prix)
+            raise HTTPException(status_code=502, detail=f"Unable to load telemetry for {payload.grand_prix} {payload.year}.") from exc
     requested_race = _normalize_race_identifier(payload.grand_prix)
     loaded_race = _normalize_race_identifier(str(model.get("circuit") or ""))
     if requested_race != loaded_race:
@@ -685,6 +795,36 @@ def load_session_model(payload: SessionLoadRequest) -> dict[str, Any]:
 
 @app.get("/api/sessions/available")
 def available_sessions(year: int) -> dict[str, Any]:
+    client = _resolve_supabase_client()
+    if client is not None:
+        try:
+            response = (
+                client.table("race_sessions")
+                .select("round_number,grand_prix,country")
+                .eq("season", year)
+                .order("round_number")
+                .execute()
+            )
+        except Exception as exc:
+            logger.exception("Supabase race listing failed for %s", year)
+            raise HTTPException(
+                status_code=502,
+                detail=f"Supabase race listing failed: {exc}",
+            ) from exc
+        rows = getattr(response, "data", None) or []
+        if rows:
+            return {
+                "year": year,
+                "races": [
+                    {
+                        "round": int(row["round_number"]),
+                        "grand_prix": str(row["grand_prix"]),
+                        "country": row.get("country"),
+                    }
+                    for row in rows
+                ],
+            }
+
     fastf1.Cache.enable_cache("f1_cache")
     try:
         schedule = fastf1.get_event_schedule(year)
@@ -712,6 +852,25 @@ def available_sessions(year: int) -> dict[str, Any]:
 
 @app.get("/api/drivers")
 def session_drivers(year: int, grand_prix: str) -> dict[str, Any]:
+    cached_model = _load_supabase_session_model(year, grand_prix)
+    if cached_model is not None:
+        roster = cached_model.get("driver_roster") or []
+        if not roster:
+            roster = [
+                {
+                    "code": str(row.get("driver_name") or row.get("code") or ""),
+                    "name": str(row.get("full_name") or row.get("driver_name") or row.get("code") or ""),
+                    "team": str(row.get("team_name") or row.get("team") or ""),
+                    "number": str(row.get("driver_number") or ""),
+                }
+                for row in (cached_model.get("drivers") or {}).values()
+            ]
+        return {
+            "year": year,
+            "grand_prix": str(cached_model.get("circuit") or grand_prix),
+            "drivers": roster,
+        }
+
     fastf1.Cache.enable_cache("f1_cache")
     try:
         session = fastf1.get_session(int(year), _normalize_race_identifier(grand_prix), "R")
@@ -747,12 +906,26 @@ def session_drivers(year: int, grand_prix: str) -> dict[str, Any]:
 def load_session_by_code(year: int, grand_prix: str, driver: str) -> dict[str, Any]:
     global ACTIVE_RACE_MODEL
 
+    model = _load_supabase_session_model(int(year), grand_prix)
+    if model is not None:
+        model = _prepare_cached_session_model(model, target_driver_code=driver)
+    else:
+        try:
+            model = process_completed_race(
+                year=int(year),
+                round_or_gp=grand_prix,
+                target_driver_code=driver,
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            logger.info("Session request rejected for %s %s: %s", year, grand_prix, exc)
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to load telemetry for %s %s (%s)", year, grand_prix, driver)
+            raise HTTPException(status_code=502, detail=f"Unable to load telemetry for {grand_prix} {year}.") from exc
+
     try:
-        model = process_completed_race(
-            year=int(year),
-            round_or_gp=grand_prix,
-            target_driver_code=driver,
-        )
         _ensure_field_cum_times_by_lap(model)
         _ensure_rival_traffic_data(model)
         ACTIVE_RACE_MODEL = model
