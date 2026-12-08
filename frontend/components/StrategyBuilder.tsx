@@ -603,6 +603,7 @@ export default function StrategyBuilder() {
   const [showWetCompounds, setShowWetCompounds] = useState(false);
   const [expandFullGrid, setExpandFullGrid] = useState(false);
   const [shareToast, setShareToast] = useState(false);
+  const [runSharedSimulation, setRunSharedSimulation] = useState(false);
   const sharedStrategy = useRef<{
     year: number;
     grandPrix: string;
@@ -611,9 +612,18 @@ export default function StrategyBuilder() {
     stops: PitStop[];
   } | null>(null);
   const sharedAutoLoadStarted = useRef(false);
+  const sharedReplayApplied = useRef(false);
+  const sharedReplayDriverNumber = useRef<number | null>(null);
+  const shareToastTimeout = useRef<number | null>(null);
   const availableYears = Array.from({ length: 5 }, (_, index) => new Date().getFullYear() - index);
   const stagedGrandPrixIsReady = availableGps.some((gp) => gp.key === stagedGrandPrixKey && gp.key.startsWith(`${stagedYear}-`));
   const simulationRunId = useRef(0);
+  useEffect(() => () => {
+    if (shareToastTimeout.current !== null) {
+      window.clearTimeout(shareToastTimeout.current);
+    }
+  }, []);
+
   const invalidateSimulation = () => {
     simulationRunId.current += 1;
     setLoading(false);
@@ -915,6 +925,9 @@ export default function StrategyBuilder() {
     if (!sessionMeta || !selectedDriverNumber) {
       return;
     }
+    if (sharedReplayDriverNumber.current === selectedDriverNumber) {
+      return;
+    }
 
     const driverStints = sessionDataDriverStints[String(selectedDriverNumber)] ?? [];
     const driverStrategy = sessionMeta.race_summary?.find(
@@ -1161,6 +1174,11 @@ export default function StrategyBuilder() {
       setSessionLoadError("Select a race and a driver from the loaded session roster.");
       return;
     }
+    if (!sharedStrategy.current) {
+      sharedReplayApplied.current = false;
+      sharedReplayDriverNumber.current = null;
+      setRunSharedSimulation(false);
+    }
 
     const requestedYear = stagedYear;
     const requestedGrandPrix = stagedGrandPrix;
@@ -1277,22 +1295,34 @@ export default function StrategyBuilder() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const year = Number(params.get("year"));
-    const grandPrix = params.get("gp");
-    const driver = params.get("driver");
-    const compound = params.get("compound")?.toUpperCase();
-    if (!Number.isFinite(year) || !grandPrix || !driver) return;
+    const grandPrix = params.get("gp")?.trim();
+    const driver = params.get("driver")?.trim();
+    const compoundText = params.get("compound")?.toUpperCase();
+    const rawStops = params.get("stops");
+    if (!Number.isInteger(year) || !grandPrix || !driver || !compoundText || rawStops === null) return;
 
-    const validCompound = compounds.find((option) => option === compound) ?? "MEDIUM";
-    const stops = (params.get("stops") ?? "")
-      .split(",")
-      .filter(Boolean)
-      .map((stop) => {
-        const [lapText, compoundText] = stop.split(":");
-        const stopCompound = compounds.find((option) => option === compoundText?.toUpperCase());
-        return { lap: Number(lapText), compound: stopCompound };
-      })
-      .filter((stop): stop is PitStop => Number.isFinite(stop.lap) && Boolean(stop.compound));
+    const validCompound = compounds.find((option) => option === compoundText);
+    if (!validCompound) {
+      setSessionLoadError(`Invalid shared starting compound: ${compoundText}.`);
+      return;
+    }
+    const stops: PitStop[] = [];
+    if (rawStops) {
+      for (const stop of rawStops.split(",")) {
+        const [lapText, stopCompoundText, ...extra] = stop.split(":");
+        const lap = Number(lapText);
+        const stopCompound = compounds.find((option) => option === stopCompoundText?.toUpperCase());
+        if (extra.length || !Number.isInteger(lap) || lap < 1 || !stopCompound) {
+          setSessionLoadError(`Invalid shared pit stop: ${stop}.`);
+          return;
+        }
+        stops.push({ lap, compound: stopCompound });
+      }
+    }
+
     sharedStrategy.current = { year, grandPrix, driver, compound: validCompound, stops };
+    sharedReplayApplied.current = false;
+    sharedReplayDriverNumber.current = null;
     setStagedYear(year);
   }, []);
 
@@ -1300,7 +1330,11 @@ export default function StrategyBuilder() {
     const shared = sharedStrategy.current;
     if (!shared || stagedYear !== shared.year || !availableGps.length) return;
     const race = availableGps.find((entry) => entry.value.toLowerCase() === shared.grandPrix.toLowerCase());
-    if (!race) return;
+    if (!race) {
+      setSessionLoadError(`Shared race "${shared.grandPrix}" is not available for ${shared.year}.`);
+      sharedStrategy.current = null;
+      return;
+    }
     if (stagedGrandPrixKey !== race.key) {
       setStagedGrandPrixKey(race.key);
       setStagedGrandPrix(race.value);
@@ -1312,7 +1346,11 @@ export default function StrategyBuilder() {
     if (!shared || !availableDrivers.length || stagedYear !== shared.year
       || stagedGrandPrix.toLowerCase() !== shared.grandPrix.toLowerCase()) return;
     const driver = availableDrivers.find((entry) => entry.code.toLowerCase() === shared.driver.toLowerCase());
-    if (!driver) return;
+    if (!driver) {
+      setSessionLoadError(`Shared driver "${shared.driver}" is not available for ${shared.grandPrix}.`);
+      sharedStrategy.current = null;
+      return;
+    }
     const number = Number(driver.number);
     if (stagedDriver !== number) {
       setStagedDriver(number);
@@ -1326,11 +1364,43 @@ export default function StrategyBuilder() {
 
   useEffect(() => {
     const shared = sharedStrategy.current;
-    if (!shared || !sessionMeta || !sharedAutoLoadStarted.current) return;
+    if (!shared || !sessionMeta || !sharedAutoLoadStarted.current || sharedReplayApplied.current) return;
+    const sharedDriver = availableDrivers.find((entry) => entry.code.toLowerCase() === shared.driver.toLowerCase());
+    const driverNumber = Number(sharedDriver?.number);
+    if (!sharedDriver || !driverNumber || Number(sessionMeta.target_driver_number) !== driverNumber) {
+      setSessionLoadError(`The loaded session did not match shared driver "${shared.driver}".`);
+      sharedStrategy.current = null;
+      return;
+    }
+
+    sharedReplayApplied.current = true;
+    sharedReplayDriverNumber.current = driverNumber;
+    setStagedDriver(driverNumber);
+    setSelectedDriverNumber(driverNumber);
     setStartingCompound(shared.compound);
     setPitStops(normalizePitStops(shared.stops, totalLaps || sessionMeta.total_laps || 0));
     sharedStrategy.current = null;
-  }, [sessionMeta, totalLaps]);
+    setRunSharedSimulation(true);
+  }, [availableDrivers, sessionMeta, totalLaps]);
+
+  useEffect(() => {
+    if (!runSharedSimulation || !sessionMeta || !selectedDriverNumber) return;
+    setRunSharedSimulation(false);
+    if (replayUnavailable) {
+      setError("The shared strategy cannot be simulated because this driver has no valid finish benchmark.");
+      return;
+    }
+    void handleSubmit();
+  }, [
+    handleSubmit,
+    pitStops,
+    replayUnavailable,
+    runSharedSimulation,
+    selectedDriverNumber,
+    sessionMeta,
+    startingCompound,
+    totalLaps,
+  ]);
 
   const handleRetrySessionLoad = () => {
     if (!stagedGrandPrix) {
@@ -1369,22 +1439,56 @@ export default function StrategyBuilder() {
   };
 
   const handleShareCall = async () => {
-    const url = new URL(window.location.href);
-    url.search = "";
-    url.searchParams.set("year", String(stagedYear));
-    url.searchParams.set("gp", stagedGrandPrix);
     const driverCode = availableDrivers.find((entry) => Number(entry.number) === selectedDriverNumber)?.code
       ?? availableDrivers.find((entry) => Number(entry.number) === stagedDriver)?.code;
-    if (driverCode) url.searchParams.set("driver", driverCode);
-    url.searchParams.set("compound", startingCompound);
-    if (orderedPitStops.length) {
-      url.searchParams.set("stops", orderedPitStops.map((stop) => `${stop.lap}:${stop.compound}`).join(","));
+    if (!stagedGrandPrix || !driverCode) {
+      setError("Select a race and driver before sharing a call.");
+      return;
     }
+
+    const params = new URLSearchParams({
+      year: String(stagedYear),
+      gp: stagedGrandPrix,
+      driver: driverCode,
+      compound: startingCompound,
+      stops: orderedPitStops.map((stop) => `${stop.lap}:${stop.compound}`).join(","),
+    });
+    const url = `${window.location.origin}/?${params.toString()}`;
+    setError(null);
     try {
-      await navigator.clipboard.writeText(url.toString());
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+        } else {
+          throw new Error("Clipboard API is unavailable.");
+        }
+      } catch {
+        const textarea = document.createElement("textarea");
+        textarea.value = url;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.left = "-9999px";
+        document.body.appendChild(textarea);
+        let copied = false;
+        try {
+          textarea.select();
+          copied = document.execCommand("copy");
+        } finally {
+          textarea.remove();
+        }
+        if (!copied) throw new Error("Clipboard access and fallback copy both failed.");
+      }
+
+      if (shareToastTimeout.current !== null) {
+        window.clearTimeout(shareToastTimeout.current);
+      }
       setShareToast(true);
-      window.setTimeout(() => setShareToast(false), 2200);
+      shareToastTimeout.current = window.setTimeout(() => {
+        setShareToast(false);
+        shareToastTimeout.current = null;
+      }, 2500);
     } catch (shareError) {
+      setShareToast(false);
       setError(shareError instanceof Error ? `Unable to copy share link: ${shareError.message}` : "Unable to copy share link.");
     }
   };
@@ -1517,7 +1621,7 @@ export default function StrategyBuilder() {
         </span>
       </div>
       {sessionLoadError ? <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"><span className="min-w-0 flex-1">{sessionLoadError}</span><button type="button" onClick={handleRetrySessionLoad} disabled={isLoading} className="rounded border border-amber-400/40 px-2 py-1 uppercase">Retry</button><button type="button" aria-label="Dismiss session error" onClick={() => setSessionLoadError(null)} className="rounded p-1 text-amber-100 hover:bg-amber-400/10"><X className="h-4 w-4" /></button></div> : null}
-      {shareToast ? <div role="status" className="fixed right-4 top-16 z-50 rounded-lg border border-emerald-400/30 bg-[#131720] px-4 py-2 text-xs text-emerald-200 shadow-xl">Link Copied</div> : null}
+      {shareToast ? <div role="status" className="fixed right-4 top-16 z-50 rounded-lg border border-emerald-400/30 bg-[#131720] px-4 py-2 text-xs text-emerald-200 shadow-xl">LINK COPIED</div> : null}
 
       <div className="grid gap-3 min-[900px]:grid-cols-[minmax(0,40fr)_minmax(0,60fr)] min-[900px]:items-start">
         <aside className="hidden">

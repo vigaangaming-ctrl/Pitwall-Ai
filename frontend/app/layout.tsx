@@ -13,8 +13,28 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://pitwall-ai.com"),
   title: "Pitwall AI",
   description: "F1 strategy dashboard and race simulation cockpit",
+  openGraph: {
+    title: "Pitwall AI",
+    description: "F1 strategy dashboard and race simulation cockpit",
+    type: "website",
+    images: [
+      {
+        url: "/api/og",
+        width: 1200,
+        height: 630,
+        alt: "Pitwall AI strategy replay",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Pitwall AI",
+    description: "F1 strategy dashboard and race simulation cockpit",
+    images: ["/api/og"],
+  },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
