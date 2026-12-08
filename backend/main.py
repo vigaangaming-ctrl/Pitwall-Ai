@@ -34,6 +34,7 @@ from engine.tyre_config import get_compound_config, get_tyre_windows
 logger = logging.getLogger("pitwall_api")
 
 load_dotenv()
+os.makedirs("f1_cache", exist_ok=True)
 fastf1.Cache.enable_cache("f1_cache")
 
 ALLOWED_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
