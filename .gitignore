@@ -1,0 +1,31 @@
+# Environment and local secrets
+.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# FastF1 and application caches
+fastf1_http_cache.sqlite*
+cache/
+
+# Node.js and Next.js
+node_modules/
+.next/
+out/
+
+# Operating system
+.DS_Store
+Thumbs.db
+
+# Keep backtest verification visible in public source history.
+!reports/backtest_scorecard.md
+!reports/backtest_scorecard.json
+
+f1_cache/
+
+f1_cache/

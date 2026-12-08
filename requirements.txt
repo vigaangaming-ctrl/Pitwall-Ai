@@ -1,0 +1,11 @@
+fastapi
+fastf1
+httpx
+numpy
+pandas
+pytest
+python-dotenv
+requests
+scikit-learn
+supabase
+uvicorn[standard]
