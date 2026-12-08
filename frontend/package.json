@@ -10,9 +10,9 @@
   },
   "dependencies": {
     "@tailwindcss/oxide": "^4.1.18",
-    "@tailwindcss/oxide-win32-x64-msvc": "^4.1.18",
+    
     "lightningcss": "^1.30.0",
-    "lightningcss-win32-x64-msvc": "^1.30.0",
+    
     "lucide-react": "^1.48.0",
     "next": "16.3.6",
     "react": "19.2.8",
