@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, AudioLines, Gauge, Info, LoaderCircle, Radio, RefreshCw, Share2, ShieldAlert, Trash2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 type PitStop = {
   lap: number;
@@ -81,7 +81,12 @@ type StrategyResult = {
   is_exact_benchmark?: boolean;
   net_pit_loss_diff_seconds?: number;
   net_sc_vsc_pit_loss_diff_seconds?: number;
-  lap_breakdown?: Array<{ pit_delta_seconds?: number }>;
+  lap_breakdown?: Array<{
+    lap?: number;
+    pit_delta_seconds?: number;
+    blocked_by?: string | null;
+    traffic_blocked?: boolean;
+  }>;
   blocked_traffic_laps?: number;
   tyre_cliff_compounds?: string[];
   lap_series?: LapTelemetry[];
@@ -132,6 +137,7 @@ type StrategyResult = {
 type DriverMeta = {
   driver_number: number;
   driver_name: string;
+  code?: string;
   team_name?: string;
   finish_position?: number;
   total_time_seconds?: number | null;
@@ -278,6 +284,77 @@ type LiveAlert = {
 const compounds = ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET"] as const;
 type Compound = (typeof compounds)[number];
 const availableCompounds: string[] = [...compounds];
+type FamousWhatIf = {
+  label: string;
+  year: number;
+  grandPrix: string;
+  driver: string;
+  compound: Compound;
+  stops: PitStop[];
+};
+
+const famousWhatIfs: FamousWhatIf[] = [
+  {
+    label: "2026 British GP · Russell VSC Undercut",
+    year: 2026,
+    grandPrix: "British Grand Prix",
+    driver: "RUS",
+    compound: "MEDIUM",
+    stops: [{ lap: 21, compound: "HARD" }, { lap: 32, compound: "MEDIUM" }],
+  },
+  {
+    label: "2026 Miami GP · Norris Early Undercut",
+    year: 2026,
+    grandPrix: "Miami Grand Prix",
+    driver: "NOR",
+    compound: "MEDIUM",
+    stops: [{ lap: 24, compound: "HARD" }],
+  },
+  {
+    label: "2024 Spanish GP · Norris Tyre-Cliff Fix",
+    year: 2024,
+    grandPrix: "Spanish Grand Prix",
+    driver: "NOR",
+    compound: "SOFT",
+    stops: [{ lap: 18, compound: "MEDIUM" }, { lap: 44, compound: "SOFT" }],
+  },
+  {
+    label: "2025 Japanese GP · McLaren Suzuka Undercut",
+    year: 2025,
+    grandPrix: "Japanese Grand Prix",
+    driver: "NOR",
+    compound: "MEDIUM",
+    stops: [{ lap: 19, compound: "HARD" }],
+  },
+];
+
+function MetricInfo({ label, description }: { label: string; description: string }) {
+  const [open, setOpen] = useState(false);
+  const tooltipId = useId();
+  return (
+    <span className="group relative inline-flex align-middle">
+      <button
+        type="button"
+        aria-label={`${label} information`}
+        aria-expanded={open}
+        aria-describedby={tooltipId}
+        title={description}
+        onClick={() => setOpen((current) => !current)}
+        className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-500/60 font-mono text-[9px] font-bold normal-case leading-none text-slate-400 hover:border-slate-300 hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-slate-300"
+      >
+        ?
+      </button>
+      <span
+        id={tooltipId}
+        role="tooltip"
+        className={`pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 w-52 -translate-x-1/2 rounded-md border border-white/15 bg-slate-950 px-2.5 py-2 text-left font-sans text-[11px] normal-case leading-4 tracking-normal text-slate-200 shadow-xl transition-opacity ${open ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"}`}
+      >
+        {description}
+      </span>
+    </span>
+  );
+}
+
 const COMPOUND_RING_COLORS: Record<Compound, string> = {
   SOFT: "#ef4444",
   MEDIUM: "#facc15",
@@ -323,13 +400,28 @@ function getPositionProbabilityBars(distribution: Record<string, number>): Array
   return [...featured, { label: "Other", percent: otherPercent }];
 }
 
-function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; accent: string }) {
+function StrategyTelemetryChart({
+  result,
+  accent,
+  strategy,
+}: {
+  result: StrategyResult;
+  accent: string;
+  strategy: SimulatedStrategy;
+}) {
   const laps = result.lap_series ?? [];
+  const [clampPitSpikes, setClampPitSpikes] = useState(true);
+  const [activeLap, setActiveLap] = useState<number | null>(null);
   if (!laps.length) return null;
 
   const chart = { left: 48, right: 736, top: 24, bottom: 184 };
   const lapCount = laps.length;
-  const allValues = laps.flatMap((entry) => [entry.p10_cum_delta, entry.p90_cum_delta]);
+  const displayValue = (value: number) => clampPitSpikes ? Math.max(-10, Math.min(10, value)) : value;
+  const allValues = laps.flatMap((entry) => [
+    displayValue(entry.p10_cum_delta),
+    displayValue(entry.p90_cum_delta),
+    displayValue(entry.median_cum_delta),
+  ]);
   const minimum = Math.min(0, ...allValues);
   const maximum = Math.max(0, ...allValues);
   const padding = Math.max(0.5, (maximum - minimum) * 0.1);
@@ -337,10 +429,10 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
   const scaleMax = maximum + padding;
   const x = (lap: number) => chart.left + ((lap - 1) / Math.max(1, lapCount - 1)) * (chart.right - chart.left);
   const y = (value: number) => chart.top + ((scaleMax - value) / (scaleMax - scaleMin)) * (chart.bottom - chart.top);
-  const linePath = laps.map((entry, index) => `${index ? "L" : "M"}${x(entry.lap)},${y(entry.median_cum_delta)}`).join(" ");
+  const linePath = laps.map((entry, index) => `${index ? "L" : "M"}${x(entry.lap)},${y(displayValue(entry.median_cum_delta))}`).join(" ");
   const bandPath = [
-    ...laps.map((entry, index) => `${index ? "L" : "M"}${x(entry.lap)},${y(entry.p90_cum_delta)}`),
-    ...laps.slice().reverse().map((entry) => `L${x(entry.lap)},${y(entry.p10_cum_delta)}`),
+    ...laps.map((entry, index) => `${index ? "L" : "M"}${x(entry.lap)},${y(displayValue(entry.p90_cum_delta))}`),
+    ...laps.slice().reverse().map((entry) => `L${x(entry.lap)},${y(displayValue(entry.p10_cum_delta))}`),
     "Z",
   ].join(" ");
   const lapStep = (chart.right - chart.left) / Math.max(1, lapCount - 1);
@@ -367,19 +459,54 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
     }))
     ?? [];
   const plannedStops = result.planned_pit_stops ?? [];
-  const stintSource = result.team_strategy?.strategy?.stints ?? result.original_team_strategy?.stints ?? [];
-  const compoundForLap = (lap: number) => stintSource.find((stint) => lap >= stint.start_lap && lap <= stint.end_lap)?.compound ?? "—";
+  const compoundForLap = (lap: number) => strategy.pitStops.reduce(
+    (compound, stop) => lap > stop.lap ? stop.compound : compound,
+    strategy.startingCompound,
+  );
   const axisValues = [scaleMax, (scaleMax + scaleMin) / 2, scaleMin];
+  const selectedLap = laps.find((entry) => entry.lap === activeLap);
+  const selectedLapPosition = selectedLap
+    ? Math.min(88, Math.max(12, ((x(selectedLap.lap) - chart.left) / (chart.right - chart.left)) * 100))
+    : 50;
+  const selectLapAt = (clientX: number, bounds: DOMRect) => {
+    const plotLeft = bounds.left + (chart.left / 760) * bounds.width;
+    const plotRight = bounds.left + (chart.right / 760) * bounds.width;
+    const targetLap = 1 + ((clientX - plotLeft) / Math.max(1, plotRight - plotLeft)) * Math.max(0, lapCount - 1);
+    const closest = laps.reduce((best, entry) =>
+      Math.abs(entry.lap - targetLap) < Math.abs(best.lap - targetLap) ? entry : best,
+    );
+    setActiveLap(closest.lap);
+  };
 
   return (
     <section className="order-2 min-w-0 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3" aria-label="Strategy telemetry chart">
-      <div className="mb-1 text-[10px] uppercase tracking-[0.22em] text-slate-400">
-        Strategy telemetry · cumulative delta vs benchmark
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[10px] uppercase tracking-[0.22em] text-slate-400">
+          Strategy telemetry · cumulative delta vs benchmark
+        </div>
+        <button
+          type="button"
+          aria-pressed={clampPitSpikes}
+          onClick={() => setClampPitSpikes((current) => !current)}
+          className={`rounded-md border px-2 py-1 font-mono text-[8px] uppercase tracking-[0.08em] transition ${clampPitSpikes ? "border-sky-400/40 bg-sky-400/10 text-sky-200" : "border-white/10 text-slate-400 hover:text-white"}`}
+        >
+          Clamp Pit Spikes (±10s) · {clampPitSpikes ? "On" : "Off"}
+        </button>
       </div>
       <div className="mb-3 text-[9px] font-mono uppercase tracking-[0.12em] text-slate-500">
-        250-rollout median and P10–P90 uncertainty band
+        250-rollout median and P10–P90 uncertainty band{clampPitSpikes ? " · plot clamped, tooltip shows raw values" : ""}
       </div>
-      <svg viewBox="0 0 760 228" className="block h-auto w-full max-w-full overflow-hidden" role="img" aria-label={`Cumulative strategy delta over ${lapCount} laps`}>
+      <div className="relative">
+      <svg
+        viewBox="0 0 760 228"
+        className="block h-auto w-full max-w-full overflow-hidden"
+        role="img"
+        aria-label={`Cumulative strategy delta over ${lapCount} laps`}
+        onPointerMove={(event) => {
+          if (event.pointerType === "mouse") selectLapAt(event.clientX, event.currentTarget.getBoundingClientRect());
+        }}
+        onPointerDown={(event) => selectLapAt(event.clientX, event.currentTarget.getBoundingClientRect())}
+      >
         {axisValues.map((value, index) => (
           <g key={`axis-${index}`}>
             <line
@@ -444,7 +571,23 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
         ))}
         <path d={linePath} fill="none" stroke={accent} strokeWidth="2.2" strokeLinejoin="round" strokeLinecap="round" />
         {laps.map((entry) => (
-          <circle key={`hover-${entry.lap}`} cx={x(entry.lap)} cy={y(entry.median_cum_delta)} r="7" fill="transparent" className="cursor-crosshair">
+          <circle
+            key={`hover-${entry.lap}`}
+            cx={x(entry.lap)}
+            cy={y(displayValue(entry.median_cum_delta))}
+            r="7"
+            fill="transparent"
+            className="cursor-crosshair"
+            tabIndex={0}
+            aria-label={`Lap ${entry.lap}: cumulative gap ${entry.median_cum_delta >= 0 ? "+" : ""}${entry.median_cum_delta.toFixed(1)} seconds, ${compoundForLap(entry.lap)}, ${entry.track_status || "GREEN"}`}
+            onPointerEnter={() => setActiveLap(entry.lap)}
+            onPointerDown={() => setActiveLap(entry.lap)}
+            onFocus={() => setActiveLap(entry.lap)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") setActiveLap(null);
+            }}
+            onClick={() => setActiveLap(entry.lap)}
+          >
             <title>{`Lap ${entry.lap} · Median ${entry.median_cum_delta >= 0 ? "+" : ""}${entry.median_cum_delta.toFixed(1)}s · P10–P90 ${entry.p10_cum_delta.toFixed(1)}s to ${entry.p90_cum_delta.toFixed(1)}s · ${compoundForLap(entry.lap)} · ${entry.track_status || "GREEN"}`}</title>
           </circle>
         ))}
@@ -453,7 +596,7 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
             <circle
               key={`event-${entry.lap}`}
               cx={x(entry.lap)}
-              cy={y(entry.median_cum_delta)}
+              cy={y(displayValue(entry.median_cum_delta))}
               r="3"
               fill={entry.cliff_active ? "#fb7185" : "#fbbf24"}
               stroke="#08080A"
@@ -474,9 +617,25 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
           </text>
         ))}
       </svg>
+      {selectedLap ? (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-2 z-10 w-48 -translate-x-1/2 rounded-lg border border-white/15 bg-slate-950/95 p-2.5 font-mono text-[9px] leading-4 text-slate-200 shadow-xl"
+          style={{ left: `${selectedLapPosition}%` }}
+        >
+          <div className="mb-1 flex items-center justify-between gap-2 text-[10px] font-bold text-white">
+            <span>Lap {selectedLap.lap}</span>
+            <button type="button" aria-label="Dismiss lap details" onClick={() => setActiveLap(null)} className="pointer-events-auto px-1 text-slate-400 hover:text-white">×</button>
+          </div>
+          <div>Cumulative Gap vs. Real: {selectedLap.median_cum_delta > 0 ? "+" : ""}{selectedLap.median_cum_delta.toFixed(1)}s</div>
+          <div>Compound: {compoundForLap(selectedLap.lap)}</div>
+          <div>Flag: {String(selectedLap.track_status ?? "").toUpperCase().includes("VSC") ? "VSC" : /SC|SAFETY_CAR/.test(String(selectedLap.track_status ?? "").toUpperCase()) ? "SC" : "—"}</div>
+        </div>
+      ) : null}
+      </div>
       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 font-mono text-[8px] uppercase tracking-[0.1em] text-slate-500">
         <span className="inline-flex items-center gap-1"><i className="h-px w-3 border-t border-dashed border-slate-400" />0.0s benchmark</span>
-        <span className="inline-flex items-center gap-1"><i className="h-2 w-3 rounded-sm bg-emerald-500/30" />P10–P90</span>
+        <span className="inline-flex items-center gap-1"><i className="h-2 w-3 rounded-sm bg-emerald-500/30" />P10–P90 <MetricInfo label="P10–P90 Band" description="The middle 80% of simulated outcomes, showing the likely range around the median." /></span>
         <span className="inline-flex items-center gap-1"><i className="h-2 w-0.5 bg-orange-400" />Simulated stop</span>
         <span className="inline-flex items-center gap-1"><i className="h-2 w-0.5 bg-blue-400" />Actual stop</span>
         <span className="inline-flex items-center gap-1"><i className="h-1.5 w-1.5 rounded-full bg-amber-400" />Traffic block</span>
@@ -936,6 +1095,32 @@ export default function StrategyBuilder() {
         return left.index - right.index;
       });
   }, [availableDrivers, sessionMeta]);
+
+  const blockedBySummary = useMemo(() => {
+    const windows: Array<{ code: string; start: number; end: number }> = [];
+    const blockedLaps = (result?.lap_breakdown ?? [])
+      .filter((entry): entry is typeof entry & { lap: number; blocked_by: string } =>
+        Number.isInteger(entry.lap) && Boolean(entry.blocked_by?.trim()))
+      .sort((left, right) => left.lap - right.lap);
+
+    for (const entry of blockedLaps) {
+      const code = entry.blocked_by.trim().toUpperCase();
+      const previous = windows[windows.length - 1];
+      if (previous?.code === code && previous.end + 1 === entry.lap) {
+        previous.end = entry.lap;
+      } else {
+        windows.push({ code, start: entry.lap, end: entry.lap });
+      }
+    }
+
+    const drivers = Object.values(sessionMeta?.drivers ?? {});
+    return windows.map(({ code, start, end }) => {
+      const rival = drivers.find((driver) => driver.code?.toUpperCase() === code);
+      const number = rival?.driver_number;
+      const lapRange = start === end ? `L${start}` : `L${start}–${end}`;
+      return `${code}${number != null ? ` (#${number})` : ""} · ${lapRange}`;
+    });
+  }, [result?.lap_breakdown, sessionMeta?.drivers]);
 
   const selectedDriver = driverOptions.find((driver) => driver.driver_number === selectedDriverNumber)
     ?? driverOptions[0]
@@ -1484,6 +1669,77 @@ export default function StrategyBuilder() {
     }
   };
 
+  const completeQueuedStrategy = (shared: NonNullable<typeof sharedStrategy.current>, driverNumber: number, raceLaps: number) => {
+    sharedReplayApplied.current = true;
+    sharedReplayDriverNumber.current = driverNumber;
+    setStagedDriver(driverNumber);
+    setSelectedDriverNumber(driverNumber);
+    setStartingCompound(shared.compound);
+    setPitStops(normalizePitStops(shared.stops, raceLaps));
+    sharedStrategy.current = null;
+    setRunSharedSimulation(true);
+  };
+
+  const applyFamousWhatIf = (scenario: FamousWhatIf) => {
+    const race = availableGps.find((entry) => entry.value.toLowerCase() === scenario.grandPrix.toLowerCase());
+    const driver = availableDrivers.find((entry) => entry.code.toLowerCase() === scenario.driver.toLowerCase());
+    sharedStrategy.current = {
+      year: scenario.year,
+      grandPrix: scenario.grandPrix,
+      driver: scenario.driver,
+      compound: scenario.compound,
+      stops: scenario.stops.map((stop) => ({ ...stop })),
+    };
+    sharedAutoLoadStarted.current = false;
+    sharedReplayApplied.current = false;
+    sharedReplayDriverNumber.current = null;
+    autoLoadAttempt.current = "";
+    invalidateSimulation(true);
+    setError(null);
+    setSessionLoadError(null);
+    setRunSharedSimulation(false);
+
+    if (stagedYear !== scenario.year) {
+      setAvailableGps([]);
+      setAvailableDrivers([]);
+      setSessionMeta(null);
+      setStagedGrandPrixKey("");
+      setStagedGrandPrix("");
+      setStagedDriver(0);
+      setSelectedDriverNumber(0);
+      setStagedYear(scenario.year);
+      return;
+    }
+
+    if (!race) return;
+
+    const sameRaceWasSelected = stagedGrandPrix.toLowerCase() === scenario.grandPrix.toLowerCase();
+    const driverNumber = driver ? Number(driver.number) : 0;
+    const loadedGrandPrix = String(sessionMeta?.grand_prix ?? sessionMeta?.race_name ?? "").trim().toLowerCase();
+    const sessionAlreadyLoaded = Boolean(
+      driverNumber
+      && sessionMeta
+      && Number(sessionMeta.year) === scenario.year
+      && loadedGrandPrix === scenario.grandPrix.toLowerCase()
+      && Number(sessionMeta.target_driver_number) === driverNumber,
+    );
+    setStagedGrandPrixKey(race.key);
+    setStagedGrandPrix(race.value);
+    if (!sameRaceWasSelected && !sessionAlreadyLoaded) {
+      setAvailableDrivers([]);
+      setSessionMeta(null);
+      setStagedDriver(0);
+      setSelectedDriverNumber(0);
+    }
+    if (!driver) return;
+
+    const queuedStrategy = sharedStrategy.current;
+    if (sessionAlreadyLoaded && queuedStrategy) {
+      sharedAutoLoadStarted.current = true;
+      completeQueuedStrategy(queuedStrategy, driverNumber, totalLaps || sessionMeta?.total_laps || 0);
+    }
+  };
+
   useEffect(() => {
     if (
       sharedStrategy.current
@@ -1587,9 +1843,19 @@ export default function StrategyBuilder() {
     }
     if (!sharedAutoLoadStarted.current) {
       sharedAutoLoadStarted.current = true;
-      void handleLoadSession();
+      const loadedGrandPrix = String(sessionMeta?.grand_prix ?? sessionMeta?.race_name ?? "").trim().toLowerCase();
+      if (
+        sessionMeta
+        && Number(sessionMeta.year) === shared.year
+        && loadedGrandPrix === shared.grandPrix.toLowerCase()
+        && Number(sessionMeta.target_driver_number) === number
+      ) {
+        completeQueuedStrategy(shared, number, totalLaps || sessionMeta.total_laps || 0);
+      } else {
+        void handleLoadSession();
+      }
     }
-  }, [availableDrivers, stagedDriver, stagedGrandPrix, stagedYear]);
+  }, [availableDrivers, sessionMeta, stagedDriver, stagedGrandPrix, stagedYear, totalLaps]);
 
   useEffect(() => {
     const shared = sharedStrategy.current;
@@ -1602,14 +1868,7 @@ export default function StrategyBuilder() {
       return;
     }
 
-    sharedReplayApplied.current = true;
-    sharedReplayDriverNumber.current = driverNumber;
-    setStagedDriver(driverNumber);
-    setSelectedDriverNumber(driverNumber);
-    setStartingCompound(shared.compound);
-    setPitStops(normalizePitStops(shared.stops, totalLaps || sessionMeta.total_laps || 0));
-    sharedStrategy.current = null;
-    setRunSharedSimulation(true);
+    completeQueuedStrategy(shared, driverNumber, totalLaps || sessionMeta.total_laps || 0);
   }, [availableDrivers, sessionMeta, totalLaps]);
 
   useEffect(() => {
@@ -1897,7 +2156,7 @@ export default function StrategyBuilder() {
         <span>Air / Track <b className="text-slate-200">{sessionMeta?.weather_summary?.air_temp_c != null ? `${sessionMeta.weather_summary.air_temp_c.toFixed(0)}°` : "—"} / {sessionMeta?.weather_summary?.track_temp_c != null ? `${sessionMeta.weather_summary.track_temp_c.toFixed(0)}°C` : "—"}</b></span>
         <span>Humidity <b className="text-slate-200">{sessionMeta?.weather_summary?.humidity_pct != null ? `${sessionMeta.weather_summary.humidity_pct.toFixed(0)}%` : "—"}</b></span>
         <span>Laps / Distance <b className="text-slate-200 tabular-nums">{totalLaps || "—"} / {totalDistanceKm ? `${totalDistanceKm.toFixed(0)} km` : "—"}</b></span>
-        <span>Base pit delta <b className="text-slate-200 tabular-nums">~{greenFlagPitLossSeconds.toFixed(1)}s</b></span>
+        <span className="inline-flex items-center gap-1">Base pit delta <MetricInfo label="Base Pit Delta" description="Estimated time lost during a standard green-flag pit stop." /><b className="text-slate-200 tabular-nums">~{greenFlagPitLossSeconds.toFixed(1)}s</b></span>
         <span className="flex min-w-0 basis-full flex-wrap gap-1 break-words md:basis-auto">Executed <b className="font-normal normal-case tracking-normal text-slate-200">{actualStrategySummary}</b></span>
         <span className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
           {(["SC", "VSC", "YELLOW"] as const).map((flag) => {
@@ -2080,6 +2339,23 @@ export default function StrategyBuilder() {
 
         <main className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] bg-[#131720] p-3 sm:p-4 xl:sticky xl:top-[116px] xl:col-start-1 xl:row-start-1 xl:max-h-[calc(100vh-132px)]">
           <div className="min-w-0 space-y-3 pitwall-scrollbar xl:min-h-0 xl:flex-1 xl:overflow-y-auto xl:pr-1">
+          <section aria-label="Famous strategy what-if presets" className="rounded-xl border border-sky-400/20 bg-sky-400/[0.04] p-2.5">
+            <div className="mb-2 font-mono text-[9px] font-semibold uppercase tracking-[0.18em] text-sky-200">Try a famous what-if</div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {famousWhatIfs.map((scenario) => (
+                <button
+                  key={scenario.label}
+                  type="button"
+                  title={`Load ${scenario.year} ${scenario.grandPrix}, select ${scenario.driver}, apply this alternate plan, and simulate`}
+                  disabled={isLoading}
+                  onClick={() => applyFamousWhatIf(scenario)}
+                  className="shrink-0 rounded-full border border-white/10 bg-[#121923] px-3 py-2 font-mono text-[9px] uppercase tracking-[0.08em] text-slate-300 transition hover:border-sky-300/50 hover:bg-sky-400/10 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                >
+                  {scenario.label}
+                </button>
+              ))}
+            </div>
+          </section>
           <div className="rounded-[18px] border border-[#1F1F28] bg-[#08080A] p-3">
             <div className="mb-3 flex items-center justify-between gap-3">
               <div><div className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Strategy builder</div><div className="mt-1 font-mono text-sm font-bold text-white">{selectedDriver?.driver_name ?? "Select a driver"} <span className="text-slate-500">· {selectedTeamName}</span></div></div>
@@ -2346,6 +2622,7 @@ export default function StrategyBuilder() {
                       : division > 0
                         ? "Slower"
                         : "On target"}
+                {result?.prob_faster !== undefined ? <MetricInfo label="Monte Carlo / Chance Faster" description="Chance Faster estimates how often simulated race outcomes beat the historical result." /> : null}
               </div>
             </div>
             <div className="font-mono text-[15px] uppercase tracking-[0.22em] text-slate-400">Delta</div>
@@ -2361,7 +2638,11 @@ export default function StrategyBuilder() {
             </div>
             {hasDivision && result?.total_net_delta !== undefined ? (
               <div className="mt-1 font-mono text-[9px] uppercase tracking-[0.12em] text-slate-500">
-                Deterministic baseline {result.total_net_delta > 0 ? "+" : ""}{result.total_net_delta.toFixed(1)}s
+                <span className="inline-flex items-center gap-1">
+                  Deterministic baseline
+                  <MetricInfo label="Deterministic Baseline" description="One fixed run anchors classification and may differ slightly from the Monte Carlo median." />
+                  {result.total_net_delta > 0 ? "+" : ""}{result.total_net_delta.toFixed(1)}s
+                </span>
               </div>
             ) : null}
             {result && actualTargetPosition != null && simulatedTargetPosition != null ? (
@@ -2399,8 +2680,18 @@ export default function StrategyBuilder() {
                 <div className="rounded-lg border border-white/[0.07] bg-[#131720] p-2 text-slate-400">Rejoin cars <b className="mt-1 block text-sm text-white tabular-nums">{result.pit_rejoin_traffic_cars ?? 0}</b></div>
               </div>
               <div className="mt-2 flex flex-wrap justify-between gap-2 font-mono text-[9px] uppercase text-slate-500">
-                <span>Dirty-air loss <b className="text-slate-200 tabular-nums">{(result.dirty_air_loss_seconds ?? 0).toFixed(1)}s</b></span>
+                <span className="inline-flex items-center gap-1">
+                  Dirty-air loss
+                  <MetricInfo label="Dirty-Air Loss" description="Estimated time lost following another car closely through turbulent air." />
+                  <b className="text-slate-200 tabular-nums">{(result.dirty_air_loss_seconds ?? 0).toFixed(1)}s</b>
+                </span>
                 <span>Pit loss by status {result.pit_loss_applied?.map((stop) => `${stop.track_status} ${stop.pit_loss_seconds.toFixed(1)}s`).join(" · ") || "—"}</span>
+              </div>
+              <div className="mt-2 border-t border-white/[0.06] pt-2 font-mono text-[9px] uppercase tracking-[0.08em] text-slate-500">
+                <span className="text-slate-400">Blocking rivals</span>
+                <span className="ml-2 normal-case tracking-normal text-slate-200">
+                  {blockedBySummary.length ? blockedBySummary.join(" · ") : "No rival IDs recorded"}
+                </span>
               </div>
             </div>
           ) : null}
@@ -2427,7 +2718,7 @@ export default function StrategyBuilder() {
             </div>
           ) : null}
 
-          {result?.lap_series?.length ? <div className={`order-2 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}><StrategyTelemetryChart result={result} accent={teamColor.primary} /></div> : null}
+          {result?.lap_series?.length && simulatedStrategy ? <div className={`order-2 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}><StrategyTelemetryChart result={result} accent={teamColor.primary} strategy={simulatedStrategy} /></div> : null}
 
           {radioMessage ? (
             <div className="order-6 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3" style={{ borderLeft: `4px solid ${teamColor.primary}`, boxShadow: `inset 0 1px 0 ${teamColor.glow}` }}>
