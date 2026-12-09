@@ -793,7 +793,9 @@ export default function StrategyBuilder() {
   const [showWetCompounds, setShowWetCompounds] = useState(false);
   const [expandFullGrid, setExpandFullGrid] = useState(false);
   const [shareToast, setShareToast] = useState(false);
-  const [runSharedSimulation, setRunSharedSimulation] = useState(false);
+  const [autoSimulationRequest, setAutoSimulationRequest] = useState<{ id: number; strategy: SimulatedStrategy } | null>(null);
+  const autoSimulationRequestId = useRef(0);
+  const handledAutoSimulationRequestId = useRef(0);
   const sharedStrategy = useRef<{
     year: number;
     grandPrix: string;
@@ -808,6 +810,16 @@ export default function StrategyBuilder() {
   const shareToastTimeout = useRef<number | null>(null);
   const stagedGrandPrixIsReady = availableGps.some((gp) => gp.key === stagedGrandPrixKey && gp.key.startsWith(`${stagedYear}-`));
   const simulationRunId = useRef(0);
+  const queueAutoSimulation = (strategy: SimulatedStrategy) => {
+    autoSimulationRequestId.current += 1;
+    setAutoSimulationRequest({
+      id: autoSimulationRequestId.current,
+      strategy: {
+        startingCompound: strategy.startingCompound,
+        pitStops: strategy.pitStops.map((stop) => ({ ...stop })),
+      },
+    });
+  };
   useEffect(() => () => {
     if (shareToastTimeout.current !== null) {
       window.clearTimeout(shareToastTimeout.current);
@@ -1328,16 +1340,19 @@ export default function StrategyBuilder() {
     )
     || sessionMeta?.driver_actual_strategy?.some((stint) => ["INTERMEDIATE", "WET"].includes(stint.compound.toUpperCase()))
   );
-  const strategyCompounds = [startingCompound, ...orderedPitStops.map((stop) => stop.compound)];
-  const usesWetCompound = strategyCompounds.some((compound) => ["INTERMEDIATE", "WET"].includes(compound));
-  const strategyUsesOnlyDryCompounds = strategyCompounds.every((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound));
-  const distinctDryCompoundCount = new Set(strategyCompounds.filter((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound))).size;
-  const dryCompoundRuleWarning = Boolean(sessionMeta)
-    && !isWetSession
-    && !raceHadWetTyreStints
-    && !usesWetCompound
-    && strategyUsesOnlyDryCompounds
-    && distinctDryCompoundCount < 2;
+  const violatesDryCompoundRule = (strategy: SimulatedStrategy) => {
+    const strategyCompounds = [strategy.startingCompound, ...strategy.pitStops.map((stop) => stop.compound)];
+    const usesWetCompound = strategyCompounds.some((compound) => ["INTERMEDIATE", "WET"].includes(compound));
+    const usesOnlyDryCompounds = strategyCompounds.every((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound));
+    const distinctDryCompoundCount = new Set(strategyCompounds.filter((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound))).size;
+    return Boolean(sessionMeta)
+      && !isWetSession
+      && !raceHadWetTyreStints
+      && !usesWetCompound
+      && usesOnlyDryCompounds
+      && distinctDryCompoundCount < 2;
+  };
+  const dryCompoundRuleWarning = violatesDryCompoundRule({ startingCompound, pitStops: orderedPitStops });
   const hardSetCount = useMemo(() => [startingCompound, ...pitStops.map((stop) => stop.compound)].filter((compound) => compound === "HARD").length, [pitStops, startingCompound]);
   const hardSetWarning = hardSetCount > 2
     ? `Uses >2 HARD stints (${hardSetCount} total; requires scrubbed set or pit-lane drive-through).`
@@ -1433,8 +1448,9 @@ export default function StrategyBuilder() {
     }
   };
 
-  const handleSubmit = async () => {
-    if (replayUnavailable) return;
+  const handleSubmit = async (strategyOverride?: SimulatedStrategy) => {
+    const strategyToRun = strategyOverride ?? { startingCompound, pitStops: orderedPitStops };
+    if (replayUnavailable || violatesDryCompoundRule(strategyToRun)) return;
     const requestId = simulationRunId.current + 1;
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 120_000);
@@ -1445,15 +1461,15 @@ export default function StrategyBuilder() {
     setBackendOffline(false);
 
     try {
-      const orderedPitStops = normalizePitStops(pitStops, totalLaps).map((stop) => ({ lap: stop.lap, compound: stop.compound }));
+      const pitStopsToRun = normalizePitStops(strategyToRun.pitStops, totalLaps).map((stop) => ({ lap: stop.lap, compound: stop.compound }));
       const response = await fetch(`${backendUrl}/api/simulate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
           driver_number: selectedDriverNumber,
-          starting_compound: startingCompound,
-          pit_stops: orderedPitStops,
+          starting_compound: strategyToRun.startingCompound,
+          pit_stops: pitStopsToRun,
           year: sessionMeta?.year,
           grand_prix: sessionMeta?.grand_prix ?? sessionMeta?.circuit,
         }),
@@ -1485,13 +1501,13 @@ export default function StrategyBuilder() {
       }
       setResult({ ...data, total_net_delta: deltaSeconds, time_delta_seconds: deltaSeconds });
       setSimulatedStrategy({
-        startingCompound,
-        pitStops: orderedPitStops.map((stop) => ({ ...stop })),
+        startingCompound: strategyToRun.startingCompound,
+        pitStops: pitStopsToRun.map((stop) => ({ ...stop })),
       });
       const radioDelta = Number(data.delta_median ?? deltaSeconds);
       const confidenceBand = Number(data.confidence_band ?? 0);
       const actualStopCount = data.team_strategy?.strategy?.pit_stops?.length ?? 0;
-      const skippedActualStop = orderedPitStops.length < actualStopCount;
+      const skippedActualStop = pitStopsToRun.length < actualStopCount;
       const hasRedFlag = Boolean(data.race_conditions?.red_flag_laps?.length);
       const netPitDelta = (data.lap_breakdown ?? []).reduce(
         (sum, lap) => sum + Number(lap.pit_delta_seconds ?? 0),
@@ -1553,7 +1569,7 @@ export default function StrategyBuilder() {
     if (!sharedStrategy.current) {
       sharedReplayApplied.current = false;
       sharedReplayDriverNumber.current = null;
-      setRunSharedSimulation(false);
+      setAutoSimulationRequest(null);
     }
 
     const requestedYear = stagedYear;
@@ -1677,7 +1693,10 @@ export default function StrategyBuilder() {
     setStartingCompound(shared.compound);
     setPitStops(normalizePitStops(shared.stops, raceLaps));
     sharedStrategy.current = null;
-    setRunSharedSimulation(true);
+    queueAutoSimulation({
+      startingCompound: shared.compound,
+      pitStops: normalizePitStops(shared.stops, raceLaps),
+    });
   };
 
   const applyFamousWhatIf = (scenario: FamousWhatIf) => {
@@ -1697,7 +1716,7 @@ export default function StrategyBuilder() {
     invalidateSimulation(true);
     setError(null);
     setSessionLoadError(null);
-    setRunSharedSimulation(false);
+    setAutoSimulationRequest(null);
 
     if (stagedYear !== scenario.year) {
       setAvailableGps([]);
@@ -1725,11 +1744,13 @@ export default function StrategyBuilder() {
     );
     setStagedGrandPrixKey(race.key);
     setStagedGrandPrix(race.value);
-    if (!sameRaceWasSelected && !sessionAlreadyLoaded) {
+    if (!sameRaceWasSelected) {
       setAvailableDrivers([]);
-      setSessionMeta(null);
-      setStagedDriver(0);
-      setSelectedDriverNumber(0);
+      if (!sessionAlreadyLoaded) {
+        setSessionMeta(null);
+        setStagedDriver(0);
+        setSelectedDriverNumber(0);
+      }
     }
     if (!driver) return;
 
@@ -1872,23 +1893,22 @@ export default function StrategyBuilder() {
   }, [availableDrivers, sessionMeta, totalLaps]);
 
   useEffect(() => {
-    if (!runSharedSimulation || !sessionMeta || !selectedDriverNumber) return;
-    setRunSharedSimulation(false);
+    const request = autoSimulationRequest;
+    if (
+      !request
+      || request.id === handledAutoSimulationRequestId.current
+      || !sessionMeta
+      || !selectedDriverNumber
+      || isLoading
+    ) return;
+    handledAutoSimulationRequestId.current = request.id;
+    setAutoSimulationRequest((current) => current?.id === request.id ? null : current);
     if (replayUnavailable) {
-      setError("The shared strategy cannot be simulated because this driver has no valid finish benchmark.");
+      setError("The selected strategy cannot be simulated because this driver has no valid finish benchmark.");
       return;
     }
-    void handleSubmit();
-  }, [
-    handleSubmit,
-    pitStops,
-    replayUnavailable,
-    runSharedSimulation,
-    selectedDriverNumber,
-    sessionMeta,
-    startingCompound,
-    totalLaps,
-  ]);
+    void handleSubmit(request.strategy);
+  }, [autoSimulationRequest, handleSubmit, isLoading, replayUnavailable, selectedDriverNumber, sessionMeta]);
 
   const handleRetrySessionLoad = () => {
     if (!stagedGrandPrix) {
@@ -1959,6 +1979,9 @@ export default function StrategyBuilder() {
     setError(null);
     setStartingCompound(plan.startingCompound);
     setPitStops(plan.pitStops);
+    if (!violatesDryCompoundRule(plan)) {
+      void handleSubmit(plan);
+    }
   };
 
   const handleShareCall = async () => {
@@ -2594,7 +2617,7 @@ export default function StrategyBuilder() {
               FIA Rule: Dry races require at least 2 different slick compounds — switch a compound to simulate.
             </div>
           ) : null}
-          <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="flex w-full shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-3 text-[10px] font-bold uppercase tracking-[0.2em] text-white shadow-lg transition disabled:cursor-not-allowed disabled:border-slate-600 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary, borderColor: dryCompoundRuleWarning ? "#475569" : `${teamColor.primary}99` }}>
+          <button type="button" onClick={() => void handleSubmit()} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="flex w-full shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-3 text-[10px] font-bold uppercase tracking-[0.2em] text-white shadow-lg transition disabled:cursor-not-allowed disabled:border-slate-600 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary, borderColor: dryCompoundRuleWarning ? "#475569" : `${teamColor.primary}99` }}>
             {loading ? <><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" /> Simulating...</> : selectedDriverIsDnf ? "Driver Retired - Replay Unavailable" : replayUnavailable ? "Benchmark Unavailable" : "Simulate Race Strategy"}
           </button>
         </main>
@@ -2687,12 +2710,12 @@ export default function StrategyBuilder() {
                 </span>
                 <span>Pit loss by status {result.pit_loss_applied?.map((stop) => `${stop.track_status} ${stop.pit_loss_seconds.toFixed(1)}s`).join(" · ") || "—"}</span>
               </div>
-              <div className="mt-2 border-t border-white/[0.06] pt-2 font-mono text-[9px] uppercase tracking-[0.08em] text-slate-500">
-                <span className="text-slate-400">Blocking rivals</span>
-                <span className="ml-2 normal-case tracking-normal text-slate-200">
-                  {blockedBySummary.length ? blockedBySummary.join(" · ") : "No rival IDs recorded"}
-                </span>
-              </div>
+              {blockedBySummary.length ? (
+                <div className="mt-2 border-t border-white/[0.06] pt-2 font-mono text-[9px] uppercase tracking-[0.08em] text-slate-500">
+                  <span className="text-slate-400">Blocking rivals</span>
+                  <span className="ml-2 normal-case tracking-normal text-slate-200">{blockedBySummary.join(" · ")}</span>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -2750,7 +2773,7 @@ export default function StrategyBuilder() {
             <span className="ml-2 text-slate-400">{simulatedTargetPosition ? `P${simulatedTargetPosition}` : "P—"}</span>
           </div>
         </div>
-        <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="rounded-md px-4 py-2 font-mono text-[9px] font-bold uppercase tracking-[0.1em] text-white disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary }}>Simulate</button>
+        <button type="button" onClick={() => void handleSubmit()} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="rounded-md px-4 py-2 font-mono text-[9px] font-bold uppercase tracking-[0.1em] text-white disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary }}>Simulate</button>
       </div>
       {showModelInfo ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowModelInfo(false); }}>
