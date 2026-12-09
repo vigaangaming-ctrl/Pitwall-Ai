@@ -2355,6 +2355,7 @@ def test_session_load_returns_official_classification_with_session_context(monke
         "race_summary": [],
         "weather_summary": {"air_temp_c": 28.0},
     }
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main, "process_completed_race", lambda **kwargs: model)
     monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
 
@@ -2388,6 +2389,7 @@ def test_session_drivers_returns_fastf1_roster_in_result_order(monkeypatch) -> N
         def load(self, **kwargs):
             assert kwargs == {"laps": False, "telemetry": False, "weather": False, "messages": False}
 
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main.fastf1, "get_session", lambda *args: FakeSession())
 
     response = backend_main.session_drivers(2025, "Austrian Grand Prix")
@@ -2403,6 +2405,7 @@ def test_session_drivers_maps_fastf1_failure_to_http_error(monkeypatch) -> None:
     def fail_to_load(*args):
         raise RuntimeError("upstream unavailable")
 
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main.fastf1, "get_session", fail_to_load)
 
     with pytest.raises(backend_main.HTTPException) as error:
@@ -2433,6 +2436,7 @@ def test_code_targeted_session_endpoint_returns_full_model(monkeypatch) -> None:
         received.update(kwargs)
         return model
 
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main, "process_completed_race", process_race)
     monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
 
@@ -2453,6 +2457,7 @@ def test_session_load_rejects_a_different_fastf1_event(monkeypatch) -> None:
         "total_laps": 66,
         "target_driver": "VER",
     }
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main, "process_completed_race", lambda **kwargs: model)
     monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
 
@@ -2484,6 +2489,7 @@ def test_session_load_returns_spa_constants_for_belgian_grand_prix(monkeypatch) 
         received.update(kwargs)
         return model
 
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main, "process_completed_race", load_race)
     monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
 

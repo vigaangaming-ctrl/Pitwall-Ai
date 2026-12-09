@@ -579,11 +579,12 @@ export default function StrategyBuilder() {
   const [radioMessage, setRadioMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedDriverNumber, setSelectedDriverNumber] = useState<number>(0);
-  const [stagedYear, setStagedYear] = useState<number>(() => new Date().getFullYear());
+  const [stagedYear, setStagedYear] = useState<number>(() => Math.max(2024, new Date().getFullYear()));
   const [stagedGrandPrix, setStagedGrandPrix] = useState<string>("");
   const [stagedGrandPrixKey, setStagedGrandPrixKey] = useState<string>("");
   const [stagedDriver, setStagedDriver] = useState<number>(0);
   const [availableGps, setAvailableGps] = useState<Array<{ key: string; label: string; value: string }>>([]);
+  const [availableYears, setAvailableYears] = useState<number[]>([]);
   const [availableDrivers, setAvailableDrivers] = useState<DriverRosterEntry[]>([]);
   const [sessionListRetryToken, setSessionListRetryToken] = useState(0);
   const [driverRosterRetryToken, setDriverRosterRetryToken] = useState(0);
@@ -615,13 +616,54 @@ export default function StrategyBuilder() {
   const sharedReplayApplied = useRef(false);
   const sharedReplayDriverNumber = useRef<number | null>(null);
   const shareToastTimeout = useRef<number | null>(null);
-  const availableYears = Array.from({ length: 5 }, (_, index) => new Date().getFullYear() - index);
   const stagedGrandPrixIsReady = availableGps.some((gp) => gp.key === stagedGrandPrixKey && gp.key.startsWith(`${stagedYear}-`));
   const simulationRunId = useRef(0);
   useEffect(() => () => {
     if (shareToastTimeout.current !== null) {
       window.clearTimeout(shareToastTimeout.current);
     }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadAvailableYears = async () => {
+      try {
+        const currentYear = new Date().getFullYear();
+        const yearsWithRaces = await Promise.all(
+          Array.from({ length: currentYear - 2024 + 1 }, (_, index) => 2024 + index)
+            .map(async (year) => {
+              const response = await fetch(`${backendUrl}/api/sessions/available?year=${year}`);
+              if (!response.ok) {
+                const payload = await response.json().catch(() => ({}));
+                throw new Error(payload.detail || `Unable to load seasons for ${year}.`);
+              }
+              const data = await response.json();
+              const hasRaces = (data.races ?? []).some((race: { grand_prix?: string; label?: string }) => {
+                const label = String(race.grand_prix ?? race.label ?? "").trim();
+                return label && !/pre-season|testing/i.test(label);
+              });
+              return hasRaces ? year : null;
+            }),
+        );
+        if (!active) return;
+        const years = yearsWithRaces
+          .filter((year): year is number => year !== null)
+          .sort((left, right) => right - left);
+        setAvailableYears(years);
+        if (years.length) {
+          setStagedYear((current) => years.includes(current) ? current : years[0]);
+        } else {
+          setSessionLoadError("No race sessions are available for 2024 or later.");
+        }
+      } catch (loadError) {
+        if (!active) return;
+        setAvailableYears([]);
+        setSessionLoadError(loadError instanceof Error ? loadError.message : "Unable to load available seasons.");
+      }
+    };
+
+    loadAvailableYears();
+    return () => { active = false; };
   }, []);
 
   const invalidateSimulation = () => {
@@ -1299,7 +1341,7 @@ export default function StrategyBuilder() {
     const driver = params.get("driver")?.trim();
     const compoundText = params.get("compound")?.toUpperCase();
     const rawStops = params.get("stops");
-    if (!Number.isInteger(year) || !grandPrix || !driver || !compoundText || rawStops === null) return;
+    if (!Number.isInteger(year) || year < 2024 || !grandPrix || !driver || !compoundText || rawStops === null) return;
 
     const validCompound = compounds.find((option) => option === compoundText);
     if (!validCompound) {
@@ -1571,7 +1613,7 @@ export default function StrategyBuilder() {
             setSelectedDriverNumber(0);
             setStagedYear(Number(e.target.value));
           }} className="command-select w-[68px]">
-            {[...new Set([...availableYears, stagedYear])].sort((a, b) => b - a).map((year) => <option key={year} value={year}>{year}</option>)}
+            {availableYears.map((year) => <option key={year} value={year}>{year}</option>)}
           </select>
           <label className="sr-only" htmlFor="command-gp">Grand Prix</label>
           <select id="command-gp" value={stagedGrandPrixKey} disabled={isLoading || availableGps.length === 0} onChange={(e) => {

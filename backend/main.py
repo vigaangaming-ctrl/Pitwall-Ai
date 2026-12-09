@@ -250,7 +250,7 @@ class RadioRequest(BaseModel):
 
 
 class SessionLoadRequest(BaseModel):
-    year: int = Field(..., ge=2000)
+    year: int = Field(..., ge=2024)
     grand_prix: str = Field(..., min_length=2)
     target_driver_number: int | None = Field(default=None, ge=1)
 
@@ -508,6 +508,25 @@ def _resolve_supabase_client() -> Client | None:
     return _get_supabase_client()
 
 
+def _require_supported_season(year: int) -> None:
+    if year < 2024:
+        raise HTTPException(status_code=422, detail="Season must be 2024 or later.")
+
+
+def _raise_if_supabase_session_unavailable(year: int, grand_prix: str) -> None:
+    if not SUPABASE_URL:
+        return
+    if _resolve_supabase_client() is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Supabase is configured but unavailable.",
+        )
+    raise HTTPException(
+        status_code=404,
+        detail=f"No stored race session found for {grand_prix} {year}.",
+    )
+
+
 def _get_default_user_id(client: Client) -> str | None:
     if SUPABASE_USER_ID:
         return SUPABASE_USER_ID
@@ -685,12 +704,15 @@ def health() -> dict[str, str]:
 def load_session_model(payload: SessionLoadRequest) -> dict[str, Any]:
     global ACTIVE_RACE_MODEL
 
+    _require_supported_season(payload.year)
     model = _load_supabase_session_model(payload.year, payload.grand_prix)
     if model is not None:
         model = _prepare_cached_session_model(
             model,
             target_driver_number=payload.target_driver_number,
         )
+    elif SUPABASE_URL:
+        _raise_if_supabase_session_unavailable(payload.year, payload.grand_prix)
     else:
         try:
             model = process_completed_race(
@@ -801,6 +823,7 @@ def load_session_model(payload: SessionLoadRequest) -> dict[str, Any]:
 
 @app.get("/api/sessions/available")
 def available_sessions(year: int) -> dict[str, Any]:
+    _require_supported_season(year)
     client = _resolve_supabase_client()
     if client is not None:
         try:
@@ -830,6 +853,13 @@ def available_sessions(year: int) -> dict[str, Any]:
                     for row in rows
                 ],
             }
+        if SUPABASE_URL:
+            return {"year": year, "races": []}
+    elif SUPABASE_URL:
+        raise HTTPException(
+            status_code=502,
+            detail="Supabase is configured but unavailable.",
+        )
 
     fastf1.Cache.enable_cache("f1_cache")
     try:
@@ -858,6 +888,7 @@ def available_sessions(year: int) -> dict[str, Any]:
 
 @app.get("/api/drivers")
 def session_drivers(year: int, grand_prix: str) -> dict[str, Any]:
+    _require_supported_season(year)
     cached_model = _load_supabase_session_model(year, grand_prix)
     if cached_model is not None:
         roster = cached_model.get("driver_roster") or []
@@ -876,6 +907,8 @@ def session_drivers(year: int, grand_prix: str) -> dict[str, Any]:
             "grand_prix": str(cached_model.get("circuit") or grand_prix),
             "drivers": roster,
         }
+    if SUPABASE_URL:
+        _raise_if_supabase_session_unavailable(year, grand_prix)
 
     fastf1.Cache.enable_cache("f1_cache")
     try:
@@ -912,9 +945,12 @@ def session_drivers(year: int, grand_prix: str) -> dict[str, Any]:
 def load_session_by_code(year: int, grand_prix: str, driver: str) -> dict[str, Any]:
     global ACTIVE_RACE_MODEL
 
+    _require_supported_season(int(year))
     model = _load_supabase_session_model(int(year), grand_prix)
     if model is not None:
         model = _prepare_cached_session_model(model, target_driver_code=driver)
+    elif SUPABASE_URL:
+        _raise_if_supabase_session_unavailable(int(year), grand_prix)
     else:
         try:
             model = process_completed_race(

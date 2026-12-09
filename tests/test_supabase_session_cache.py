@@ -99,6 +99,7 @@ def test_session_load_uses_supabase_before_fastf1(monkeypatch: pytest.MonkeyPatc
 
 def test_session_load_falls_back_when_supabase_has_no_session(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _cached_model()
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", None)
     monkeypatch.setattr(backend_main, "supabase_client", FakeSupabaseClient([]))
     monkeypatch.setattr(backend_main, "process_completed_race", lambda **_kwargs: model)
     monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
@@ -109,6 +110,26 @@ def test_session_load_falls_back_when_supabase_has_no_session(monkeypatch: pytes
 
     assert response["circuit"] == "Bahrain Grand Prix"
     assert backend_main.ACTIVE_RACE_MODEL is model
+
+
+def test_configured_supabase_missing_session_does_not_fall_back_to_fastf1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(backend_main, "supabase_client", FakeSupabaseClient([]))
+    monkeypatch.setattr(
+        backend_main,
+        "process_completed_race",
+        lambda **_kwargs: pytest.fail("FastF1 must not run when Supabase is configured."),
+    )
+
+    with pytest.raises(backend_main.HTTPException) as error:
+        backend_main.load_session_model(
+            backend_main.SessionLoadRequest(year=2024, grand_prix="Bahrain Grand Prix")
+        )
+
+    assert error.value.status_code == 404
+    assert "No stored race session found" in error.value.detail
 
 
 def test_available_sessions_reads_supabase_first(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -133,3 +154,27 @@ def test_available_sessions_reads_supabase_first(monkeypatch: pytest.MonkeyPatch
             {"round": 1, "grand_prix": "Bahrain Grand Prix", "country": "Bahrain"}
         ],
     }
+
+
+def test_configured_supabase_available_sessions_never_falls_back_to_fastf1(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(backend_main, "supabase_client", FakeSupabaseClient([]))
+    monkeypatch.setattr(
+        backend_main.fastf1,
+        "get_event_schedule",
+        lambda _year: pytest.fail("FastF1 must not run when Supabase is configured."),
+    )
+
+    assert backend_main.available_sessions(2024) == {"year": 2024, "races": []}
+
+
+def test_session_loading_rejects_seasons_before_2024() -> None:
+    with pytest.raises(ValueError):
+        backend_main.SessionLoadRequest(year=2023, grand_prix="Bahrain Grand Prix")
+
+    with pytest.raises(backend_main.HTTPException) as error:
+        backend_main.available_sessions(2023)
+
+    assert error.value.status_code == 422
