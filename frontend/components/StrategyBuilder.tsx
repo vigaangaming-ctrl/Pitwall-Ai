@@ -139,18 +139,34 @@ type RaceFlag = {
   type?: string;
   lap_start?: number;
   lap_end?: number;
+  pit_loss?: number;
 };
 
-function flagDisplayName(type: string): string {
-  if (type.includes("RED_FLAG")) return "Red Flag";
-  if (type.includes("VSC")) return "VSC";
-  if (type.includes("SAFETY_CAR") || type === "SC") return "SC";
-  return "Yellow";
+type FlagKind = "SC" | "VSC" | "YELLOW" | "RED";
+
+type RaceFlagPeriod = {
+  type: FlagKind;
+  lap_start: number;
+  lap_end: number;
+  pit_loss: number | undefined;
+};
+
+function normalizeFlagType(type: string): FlagKind | null {
+  const normalized = type.toUpperCase();
+  if (normalized.includes("RED_FLAG")) return "RED";
+  if (normalized.includes("VSC")) return "VSC";
+  if (normalized.includes("SAFETY_CAR") || normalized === "SC") return "SC";
+  if (normalized.includes("YELLOW")) return "YELLOW";
+  return null;
 }
 
-function formatTrackStatusLabel(flags: Array<{ type: string; lap_start: number; lap_end: number }>): string {
+function formatLapRange(start: number, end: number): string {
+  return start === end ? `L${start}` : `L${start}–${end}`;
+}
+
+function formatTrackStatusLabel(flags: RaceFlagPeriod[]): string {
   if (!flags.length) return "Track Status: Full Green (No SC/VSC)";
-  const summaries = flags.map((flag) => `${flagDisplayName(flag.type)} (${flag.lap_start}-${flag.lap_end})`);
+  const summaries = flags.map((flag) => `${flag.type === "RED" ? "Red Flag" : flag.type} ${formatLapRange(flag.lap_start, flag.lap_end)}`);
   return `Track Status: ${summaries.join(" · ")}`;
 }
 
@@ -203,7 +219,7 @@ type SessionMeta = {
   yellow_flag_laps?: number[][];
   vsc_laps?: number[][];
   red_flag_laps?: number[][];
-  flag_events?: Array<{ lap: number; type: string; pit_loss?: number }>;
+  flag_events?: Array<{ lap?: number; lap_start?: number; lap_end?: number; type: string; pit_loss?: number }>;
   driver_actual_strategy?: Array<{ stint: number; compound: string; start_lap: number; end_lap: number; total_laps: number }>;
   driver_stints?: Record<string, Array<{ start_lap: number; end_lap: number; compound: string }>>;
   tyre_windows?: Record<string, { min_laps: number; recommended_max_laps: number; cliff_lap: number; max_useful_life?: number }>;
@@ -907,21 +923,59 @@ export default function StrategyBuilder() {
   }, [sessionMeta]);
 
   const raceBriefingFlags = useMemo(() => {
-    const ranges = [
+    const ranges: RaceFlag[] = [
       ...(sessionMeta?.race_flags ?? []),
-      ...(sessionMeta?.flag_events ?? []).map((event) => ({ type: event.type, lap_start: event.lap, lap_end: event.lap })),
+      ...(sessionMeta?.flag_events ?? []).map((event) => ({
+        type: event.type,
+        lap_start: event.lap_start ?? event.lap,
+        lap_end: event.lap_end ?? event.lap_start ?? event.lap,
+        pit_loss: event.pit_loss,
+      })),
+      ...(sessionMeta?.safety_car_laps ?? []).map(([start, end]) => ({
+        type: "SAFETY_CAR",
+        lap_start: start,
+        lap_end: end ?? start,
+      })),
+      ...(sessionMeta?.vsc_laps ?? []).map(([start, end]) => ({
+        type: "VSC",
+        lap_start: start,
+        lap_end: end ?? start,
+      })),
+      ...(sessionMeta?.yellow_flag_laps ?? []).map(([start, end]) => ({
+        type: "YELLOW_FLAG",
+        lap_start: start,
+        lap_end: end ?? start,
+      })),
+      ...(sessionMeta?.track_status_by_lap ?? []).map((type, index) => ({
+        type,
+        lap_start: index + 1,
+        lap_end: index + 1,
+      })),
     ];
 
     const normalized = ranges
-      .filter((range) => range.type && typeof range.lap_start === "number" && typeof range.lap_end === "number")
-      .map((range) => ({ type: String(range.type).toUpperCase(), lap_start: Number(range.lap_start), lap_end: Number(range.lap_end) }))
-      .sort((a, b) => a.lap_start - b.lap_start);
-
-    const grouped: Array<{ type: string; lap_start: number; lap_end: number }> = [];
+      .map((range) => ({
+        type: normalizeFlagType(String(range.type ?? "")),
+        lap_start: Number(range.lap_start),
+        lap_end: Number(range.lap_end),
+        pit_loss: typeof range.pit_loss === "number" && Number.isFinite(range.pit_loss)
+          ? range.pit_loss
+          : undefined,
+      }))
+      .filter((range): range is RaceFlagPeriod => Boolean(
+        range.type
+        && Number.isInteger(range.lap_start)
+        && Number.isInteger(range.lap_end)
+        && range.lap_start > 0
+        && range.lap_end >= range.lap_start,
+      ))
+      .sort((a, b) => a.lap_start - b.lap_start || a.lap_end - b.lap_end);
+    const grouped: RaceFlagPeriod[] = [];
     for (const range of normalized) {
       const previous = grouped[grouped.length - 1];
       if (previous && previous.type === range.type && range.lap_start <= previous.lap_end + 1) {
         previous.lap_end = Math.max(previous.lap_end, range.lap_end);
+        previous.pit_loss ??= range.pit_loss;
         continue;
       }
       grouped.push({ ...range });
@@ -1656,9 +1710,33 @@ export default function StrategyBuilder() {
         <span>Base pit delta <b className="text-slate-200 tabular-nums">~{greenFlagPitLossSeconds.toFixed(1)}s</b></span>
         <span className="flex basis-full flex-wrap gap-1 md:basis-auto">Executed <b className="font-normal normal-case tracking-normal text-slate-200">{actualStrategySummary}</b></span>
         <span className="ml-auto flex items-center gap-2">
-          {["SC", "VSC", "Yellow"].map((flag) => {
-            const active = raceBriefingFlags.some((entry) => flag === "SC" ? entry.type.includes("SAFETY_CAR") || entry.type === "SC" : flag === "VSC" ? entry.type.includes("VSC") : entry.type.includes("YELLOW"));
-            return <span key={flag} className={`rounded border px-1.5 py-0.5 ${active ? "border-amber-400/40 bg-amber-400/10 text-amber-200" : "border-white/10 text-slate-600"}`}>{flag}</span>;
+          {(["SC", "VSC", "YELLOW"] as const).map((flag) => {
+            const periods = raceBriefingFlags.filter((entry) => entry.type === flag);
+            const lapSummary = periods.map((entry) => formatLapRange(entry.lap_start, entry.lap_end)).join(", ");
+            const compactYellow = flag === "YELLOW" && periods.length > 3;
+            const label = compactYellow
+              ? `YELLOW (${periods.length})`
+              : periods.length
+                ? `${flag} ${lapSummary}`
+                : flag;
+            const title = periods.length
+              ? `${flag === "YELLOW" ? "Yellow flag" : flag} laps: ${lapSummary}`
+              : `No ${flag === "YELLOW" ? "yellow flag" : flag} periods recorded`;
+            const activeColor = flag === "VSC"
+              ? "border-sky-400/40 bg-sky-400/10 text-sky-200"
+              : flag === "YELLOW"
+                ? "border-yellow-400/40 bg-yellow-400/10 text-yellow-200"
+                : "border-amber-400/40 bg-amber-400/10 text-amber-200";
+            return (
+              <span
+                key={flag}
+                title={title}
+                aria-label={label}
+                className={`rounded border px-1.5 py-0.5 ${periods.length ? activeColor : "border-white/10 text-slate-600"}`}
+              >
+                {label}
+              </span>
+            );
           })}
         </span>
       </div>
@@ -1876,11 +1954,34 @@ export default function StrategyBuilder() {
                 </div>
                 );
               })}
+              {raceBriefingFlags
+                .filter((flag) => totalLaps > 0 && (flag.type === "SC" || flag.type === "VSC"))
+                .map((flag) => {
+                  const greenFlagLoss = greenFlagPitLossSeconds;
+                  const lossMultiplier = flag.type === "SC" ? 0.52 : 0.62;
+                  const discountedPitLoss = Number.isFinite(flag.pit_loss)
+                    ? Number(flag.pit_loss)
+                    : greenFlagLoss * lossMultiplier;
+                  const period = formatLapRange(flag.lap_start, flag.lap_end);
+                  const flagName = flag.type === "SC" ? "Safety Car" : "Virtual Safety Car";
+                  const pitLossLabel = Number.isFinite(flag.pit_loss) ? "Pit loss" : "Estimated discounted pit loss";
+                  return (
+                    <span
+                      key={`caution-band-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
+                      title={`${flagName} · ${period} · ${pitLossLabel}: ${discountedPitLoss.toFixed(1)}s (green flag: ${greenFlagLoss.toFixed(1)}s)`}
+                      aria-label={`${flagName}, ${period}, ${pitLossLabel.toLowerCase()} ${discountedPitLoss.toFixed(1)} seconds`}
+                      className={`pointer-events-auto absolute inset-y-0 z-10 border-x ${flag.type === "SC" ? "border-amber-300/50 bg-amber-300/15" : "border-sky-300/50 bg-sky-300/15"}`}
+                      style={{
+                        left: `${((flag.lap_start - 1) / totalLaps) * 100}%`,
+                        width: `${((flag.lap_end - flag.lap_start + 1) / totalLaps) * 100}%`,
+                      }}
+                    />
+                  );
+                })}
               {(sessionMeta?.track_status_by_lap ?? []).map((status, index) => {
                 const normalized = String(status).toUpperCase();
-                const isFlag = normalized.includes("RED") || normalized.includes("SAFETY_CAR") || normalized === "SC" || normalized.includes("VSC");
-                if (!isFlag || totalLaps <= 0) return null;
-                return <span key={`flag-${index}`} title={`${normalized} · Lap ${index + 1}`} className="absolute top-0 z-10 h-full w-[2px] bg-amber-300 shadow-[0_0_5px_rgba(252,211,77,.9)]" style={{ left: `${((index + 0.5) / totalLaps) * 100}%` }} />;
+                if (!normalized.includes("RED") || totalLaps <= 0) return null;
+                return <span key={`flag-${index}`} title={`RED FLAG · L${index + 1}`} className="absolute top-0 z-10 h-full w-[2px] bg-red-400 shadow-[0_0_5px_rgba(248,113,113,.9)]" style={{ left: `${((index + 0.5) / totalLaps) * 100}%` }} />;
               })}
             </div>
             <div className="mt-1 flex justify-between font-mono text-[8px] text-slate-600"><span>L1</span><span>L{totalLaps || "—"}</span></div>
