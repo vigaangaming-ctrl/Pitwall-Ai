@@ -201,6 +201,8 @@ class StrategySubmission(BaseModel):
     pit_stops: list[PitStop]
     total_laps: int | None = Field(default=None, ge=40, le=120)
     seed: int | None = Field(default=None, ge=0)
+    year: int | None = Field(default=None, ge=2024)
+    grand_prix: str | None = Field(default=None, min_length=2)
 
     @field_validator("starting_compound")
     @classmethod
@@ -741,6 +743,8 @@ def load_session_model(payload: SessionLoadRequest) -> dict[str, Any]:
 
     _ensure_field_cum_times_by_lap(model)
     _ensure_rival_traffic_data(model)
+    model["year"] = payload.year
+    model["grand_prix"] = payload.grand_prix
     ACTIVE_RACE_MODEL = model
 
     total_laps = int(model["total_laps"])
@@ -970,6 +974,8 @@ def load_session_by_code(year: int, grand_prix: str, driver: str) -> dict[str, A
     try:
         _ensure_field_cum_times_by_lap(model)
         _ensure_rival_traffic_data(model)
+        model["year"] = int(year)
+        model["grand_prix"] = grand_prix
         ACTIVE_RACE_MODEL = model
         weather_summary = model.get("weather_summary", {}) or {}
         selected_driver = next(
@@ -1020,6 +1026,49 @@ def load_session_by_code(year: int, grand_prix: str, driver: str) -> dict[str, A
 
 @app.post("/api/simulate", response_model=StrategySimulationResponse)
 def simulate_strategy(payload: StrategySubmission) -> dict[str, Any]:
+    global ACTIVE_RACE_MODEL
+
+    active_model = ACTIVE_RACE_MODEL or {}
+    if (payload.year is None) != (payload.grand_prix is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide both year and grand_prix to restore a race session.",
+        )
+
+    requested_race_matches = (
+        active_model
+        and payload.year is not None
+        and payload.grand_prix is not None
+        and int(active_model.get("year") or 0) == payload.year
+        and normalize_race_key(
+            str(active_model.get("grand_prix") or active_model.get("circuit") or "")
+        ) == normalize_race_key(payload.grand_prix)
+    )
+    if not active_model or (payload.year is not None and not requested_race_matches):
+        if payload.year is not None and payload.grand_prix and SUPABASE_URL:
+            restored_model = _load_supabase_session_model(payload.year, payload.grand_prix)
+            if restored_model is None:
+                _raise_if_supabase_session_unavailable(payload.year, payload.grand_prix)
+            active_model = _prepare_cached_session_model(
+                restored_model,
+                target_driver_number=payload.driver_number,
+            )
+            _ensure_field_cum_times_by_lap(active_model, payload.driver_number)
+            _ensure_rival_traffic_data(active_model, payload.driver_number)
+            active_model["year"] = payload.year
+            active_model["grand_prix"] = payload.grand_prix
+            ACTIVE_RACE_MODEL = active_model
+        elif not active_model:
+            raise HTTPException(
+                status_code=409,
+                detail="Load a completed race session before simulating a strategy.",
+            )
+        else:
+            raise HTTPException(
+                status_code=409,
+                detail="The loaded race does not match the selected season and Grand Prix.",
+            )
+
     valid_compounds = {"SOFT", "MEDIUM", "HARD"}
     planned_compounds = {payload.starting_compound.upper()}
     planned_compounds.update(stop.compound.upper() for stop in payload.pit_stops)
@@ -1031,13 +1080,10 @@ def simulate_strategy(payload: StrategySubmission) -> dict[str, Any]:
         )
 
     try:
-        _validate_strategy_compound_rules(payload.starting_compound, [stop.model_dump() for stop in payload.pit_stops], is_wet_track=bool(ACTIVE_RACE_MODEL and ACTIVE_RACE_MODEL.get("weather_summary", {}).get("rainfall", False)))
+        _validate_strategy_compound_rules(payload.starting_compound, [stop.model_dump() for stop in payload.pit_stops], is_wet_track=bool(active_model.get("weather_summary", {}).get("rainfall", False)))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    active_model = ACTIVE_RACE_MODEL or {}
-    if not active_model:
-        raise HTTPException(status_code=409, detail="Load a completed race session before simulating a strategy.")
     _ensure_field_cum_times_by_lap(active_model, payload.driver_number)
     _ensure_rival_traffic_data(active_model, payload.driver_number)
 
@@ -1450,10 +1496,26 @@ def leaderboard() -> dict[str, Any]:
 
 @app.post("/api/radio")
 def radio_strategy(payload: RadioRequest) -> dict[str, str]:
+    simulation_context = dict(payload.simulation_context)
+    active_model = ACTIVE_RACE_MODEL or {}
+    summary = _find_driver_race_summary(active_model, payload.driver_number)
+    driver = (active_model.get("drivers") or {}).get(str(payload.driver_number), {})
+    if not simulation_context.get("driver_code"):
+        simulation_context["driver_code"] = (
+            summary.get("code")
+            or driver.get("code")
+            or driver.get("abbreviation")
+        )
+    if not simulation_context.get("driver_name"):
+        simulation_context["driver_name"] = (
+            summary.get("driver_name")
+            or driver.get("driver_name")
+            or driver.get("name")
+        )
     message = generate_radio_message(
         driver_number=payload.driver_number,
         delta_seconds=payload.time_delta_seconds,
         blunder_avoided=payload.blunder_avoided,
-        simulation_context=payload.simulation_context,
+        simulation_context=simulation_context,
     )
     return {"radio_message": message}

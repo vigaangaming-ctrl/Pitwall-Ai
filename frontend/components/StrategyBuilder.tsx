@@ -203,6 +203,8 @@ type RaceDriverSummary = {
 };
 
 type SessionMeta = {
+  year?: number;
+  grand_prix?: string;
   race_name?: string;
   circuit?: string;
   total_laps?: number;
@@ -1184,12 +1186,13 @@ export default function StrategyBuilder() {
       }
     } catch {
       if (requestId === simulationRunId.current) {
-        const driverName = String(
-          simulationContext.driver_name
-          || simulationContext.driver_code
-          || `Driver ${driverNumber}`,
-        );
-        setRadioMessage(`${driverName}, this is the pit wall. We are staying on plan and pushing for the next window.`);
+        const driverName = String(simulationContext.driver_name || "").trim();
+        const driverLabel = String(
+          simulationContext.driver_code
+          || driverName.split(/\s+/).pop()
+          || "",
+        ).trim();
+        setRadioMessage(`${driverLabel ? `${driverLabel}, ` : ""}this is the pit wall. We are staying on plan and pushing for the next window.`);
       }
     }
   };
@@ -1215,6 +1218,8 @@ export default function StrategyBuilder() {
           driver_number: selectedDriverNumber,
           starting_compound: startingCompound,
           pit_stops: orderedPitStops,
+          year: sessionMeta?.year,
+          grand_prix: sessionMeta?.grand_prix ?? sessionMeta?.circuit,
         }),
       });
 
@@ -1982,8 +1987,6 @@ export default function StrategyBuilder() {
 
             <div className="relative flex h-10 overflow-hidden rounded-lg border border-[#1F1F28] bg-[#0a0a0c]">
               {stintTimeline.map((segment, index) => {
-                const life = compoundLives[segment.label];
-                const pastCliff = life !== undefined && segment.laps > life.maxUsefulLife;
                 return (
                 <div
                   key={`${segment.label}-${segment.start}-${index}`}
@@ -1992,7 +1995,6 @@ export default function StrategyBuilder() {
                   style={{
                     flex: `${segment.laps} 1 0%`,
                     backgroundColor: COMPOUND_RING_COLORS[segment.label],
-                    backgroundImage: pastCliff ? "repeating-linear-gradient(135deg, rgba(127,29,29,.65) 0 4px, transparent 4px 8px)" : undefined,
                   }}
                 >
                   <span className="truncate">{segment.label}</span>
@@ -2001,7 +2003,7 @@ export default function StrategyBuilder() {
                 );
               })}
             </div>
-            <div className="relative mt-1 h-[7px] overflow-hidden rounded-sm bg-[#252b35]" aria-label="Track status ribbon">
+            <div className="relative mt-1 h-2 overflow-hidden rounded-sm border border-white/10 bg-slate-950" aria-label="Track status ribbon">
               {raceBriefingFlags
                 .filter((flag) => totalLaps > 0 && flag.lap_start <= totalLaps && flag.type !== "RED")
                 .map((flag) => {
@@ -2028,7 +2030,7 @@ export default function StrategyBuilder() {
                       key={`track-ribbon-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
                       title={`${flagName} · ${period} · Pit-loss estimate: ${pitLossEstimate.toFixed(1)}s (green flag: ${greenFlagLoss.toFixed(1)}s)`}
                       aria-label={`${flagName}, ${period}, estimated pit loss ${pitLossEstimate.toFixed(1)} seconds`}
-                      className={`absolute inset-y-0 ${colorClass}`}
+                      className={`absolute inset-y-0 border-r border-slate-950 ${colorClass}`}
                       style={{
                         left: `${((flag.lap_start - 1) / totalLaps) * 100}%`,
                         width: `${((Math.min(flag.lap_end, totalLaps) - flag.lap_start + 1) / totalLaps) * 100}%`,
@@ -2036,27 +2038,15 @@ export default function StrategyBuilder() {
                     />
                   );
                 })}
-              {raceBriefingFlags
-                .filter((flag) => totalLaps > 0 && flag.type === "RED" && flag.lap_start <= totalLaps)
-                .map((flag) => (
-                  <span
-                    key={`track-ribbon-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
-                    title={`Red Flag · ${formatLapRange(flag.lap_start, flag.lap_end)} · Pit-loss estimate: 0.0s`}
-                    aria-label={`Red Flag, ${formatLapRange(flag.lap_start, flag.lap_end)}, estimated pit loss 0 seconds`}
-                    className="absolute inset-y-0 bg-red-400"
-                    style={{
-                      left: `${((flag.lap_start - 1) / totalLaps) * 100}%`,
-                      width: `${((Math.min(flag.lap_end, totalLaps) - flag.lap_start + 1) / totalLaps) * 100}%`,
-                    }}
-                  />
-                ))}
             </div>
-            <div className="mt-1 flex justify-between font-mono text-[8px] text-slate-600"><span>L1</span><span>L{totalLaps || "—"}</span></div>
-            <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[8px] uppercase tracking-[0.08em] text-slate-500" aria-label="Track status legend">
-              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-amber-400" />SC</span>
-              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-sky-400" />VSC</span>
-              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-yellow-300" />Yellow</span>
-              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-red-400" />Red</span>
+            <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[8px] text-slate-500">
+              <span className="shrink-0">L1</span>
+              <div className="flex flex-wrap items-center justify-center gap-x-2 font-mono text-[8px] uppercase tracking-[0.08em] text-slate-400" aria-label="Track status legend">
+                <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-amber-400" />SC</span>
+                <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-sky-400" />VSC</span>
+                <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-yellow-300" />YELLOW</span>
+              </div>
+              <span className="shrink-0">L{totalLaps || "—"}</span>
             </div>
             <div className="mt-3 grid gap-2 sm:grid-cols-2">
               {stintTimeline.map((segment, index) => {
@@ -2271,7 +2261,7 @@ export default function StrategyBuilder() {
           ) : null}
 
           {error ? (
-            <div role="alert" className="fixed right-4 top-4 z-[100] flex max-w-[calc(100vw-2rem)] items-start gap-3 rounded-xl border border-red-500/40 bg-[#1b0b0e] p-4 text-sm text-red-100 shadow-xl sm:max-w-md">
+            <div role="alert" className="fixed bottom-16 right-4 z-[100] flex max-w-[calc(100vw-2rem)] items-start gap-3 rounded-xl border border-red-500/40 bg-[#1b0b0e] p-4 text-sm text-red-100 shadow-xl sm:max-w-md md:bottom-4">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" aria-hidden="true" />
               <span className="min-w-0 flex-1 break-words">{error}</span>
               <button type="button" aria-label="Dismiss error" onClick={() => setError(null)} className="rounded p-1 text-red-200 hover:bg-red-500/15">

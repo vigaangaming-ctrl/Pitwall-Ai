@@ -19,10 +19,15 @@ SYSTEM_PROMPT = (
 
 
 def _net_pit_loss_diff_seconds(context: dict[str, Any]) -> float:
-    value = context.get("net_pit_loss_diff_seconds")
-    if value is None:
-        value = context.get("net_sc_vsc_pit_loss_diff_seconds")
-    return float(value or 0.0)
+    return float(context.get("net_pit_loss_diff_seconds") or 0.0)
+
+
+def _driver_label(context: dict[str, Any]) -> str:
+    code = str(context.get("driver_code") or "").strip()
+    if code:
+        return code
+    name = str(context.get("driver_name") or "").strip()
+    return name.rsplit(maxsplit=1)[-1] if name else ""
 
 
 def _fallback_radio_message(
@@ -37,11 +42,7 @@ def _fallback_radio_message(
     reasons: list[str] = []
     is_exact_benchmark = bool(context.get("is_exact_benchmark"))
     is_dead_heat = abs_delta <= 0.3
-    driver_label = str(
-        context.get("driver_name")
-        or context.get("driver_code")
-        or f"Driver {driver_number}"
-    ).strip() or f"Driver {driver_number}"
+    driver_label = _driver_label(context)
 
     traffic_loss = float(context.get("time_lost_in_traffic") or 0.0)
     traffic_laps = int(context.get("laps_in_traffic") or 0)
@@ -134,8 +135,9 @@ def _fallback_radio_message(
             verdict = "We are stable, but a clean lap is still needed to defend the plan."
 
     reason_text = "; ".join(reasons) or "the lap-by-lap model is holding the strategy on plan"
+    greeting = f"{driver_label}, " if driver_label else ""
     return (
-        f"{driver_label}, this is the pit wall: {pace_text}, with {reason_text}. "
+        f"{greeting}this is the pit wall: {pace_text}, with {reason_text}. "
         f"{verdict} Keep the clean line and protect the next strategic window."
     )
 
@@ -149,6 +151,11 @@ def generate_radio_message(
     """Generate a Ferrari-style pit-wall radio call from the strategy telemetry."""
     api_key = os.getenv("OPENAI_API_KEY")
     context = simulation_context or {}
+    reason_context = {
+        key: value
+        for key, value in context.items()
+        if key != "net_sc_vsc_pit_loss_diff_seconds"
+    }
     if (
         not api_key
         or bool(context.get("is_exact_benchmark"))
@@ -170,12 +177,11 @@ def generate_radio_message(
             {
                 "role": "user",
                 "content": (
-                    f"Driver name or abbreviation: {context.get('driver_name') or context.get('driver_code') or f'Driver {driver_number}'}\n"
-                    f"Driver number: {driver_number}\n"
+                    f"Driver name or abbreviation: {_driver_label(context) or 'not supplied; do not address by number'}\n"
                     f"Time delta versus Ferrari benchmark: {delta_seconds:.1f} seconds\n"
                     f"Negative is quicker than benchmark; positive is slower than benchmark.\n"
                     f"Blunder avoided: {str(blunder_avoided).lower()}\n"
-                    f"Simulation reasons: {simulation_context or {}}"
+                    f"Simulation reasons: {reason_context}"
                 ),
             },
         ],

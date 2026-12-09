@@ -1818,7 +1818,13 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
             }
         ],
     }
-    monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", model)
+    monkeypatch.setattr(backend_main, "ACTIVE_RACE_MODEL", None)
+    monkeypatch.setattr(backend_main, "SUPABASE_URL", "https://supabase.example")
+    monkeypatch.setattr(
+        backend_main,
+        "_load_supabase_session_model",
+        lambda year, grand_prix: model if (year, grand_prix) == (2024, "Bahrain Grand Prix") else None,
+    )
     monkeypatch.setattr(backend_main, "_persist_strategy_and_result", lambda *args, **kwargs: None)
     simulator_arguments: dict[str, object] = {}
 
@@ -1852,6 +1858,8 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
             driver_number=16,
             starting_compound="MEDIUM",
             pit_stops=[{"lap": 20, "compound": "HARD"}],
+            year=2024,
+            grand_prix="Bahrain Grand Prix",
         )
     )
 
@@ -2803,7 +2811,7 @@ def test_generate_radio_message_reports_vsc_pit_loss_savings_and_driver_name(
         },
     )
 
-    assert "george russell" in message.lower()
+    assert "russell" in message.lower()
     assert "saved 11.4 seconds in total pit-lane loss through the sc/vsc pit window" in message.lower()
     assert "higher than the executed plan" not in message.lower()
     assert "driver 63" not in message.lower()
@@ -2819,6 +2827,39 @@ def test_generate_radio_message_reports_vsc_pit_loss_savings_and_driver_name(
         },
     )
     assert "total simulated pit-lane loss is 18.6 seconds higher than the executed plan" in higher_cost_message.lower()
+
+    legacy_delta_message = generate_radio_message(
+        63,
+        2.0,
+        False,
+        {"net_sc_vsc_pit_loss_diff_seconds": 18.6},
+    )
+    assert "higher than the executed plan" not in legacy_delta_message.lower()
+    assert "driver 63" not in legacy_delta_message.lower()
+
+
+def test_radio_endpoint_uses_cached_driver_abbreviation(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setattr(
+        backend_main,
+        "ACTIVE_RACE_MODEL",
+        {
+            "race_summary": [
+                {"driver_number": 63, "driver_name": "George Russell", "code": "RUS"},
+            ],
+            "drivers": {"63": {"driver_name": "George Russell", "code": "RUS"}},
+        },
+    )
+
+    response = backend_main.radio_strategy(
+        backend_main.RadioRequest(
+            driver_number=63,
+            time_delta_seconds=1.0,
+            simulation_context={},
+        )
+    )
+
+    assert response["radio_message"].startswith("RUS,")
 
 
 def test_generate_radio_message_has_correct_tyre_cliff_grammar(monkeypatch) -> None:
