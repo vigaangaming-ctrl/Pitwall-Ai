@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, AudioLines, Gauge, Info, LoaderCircle, Radio, Share2, ShieldAlert, Trash2, X, Zap } from "lucide-react";
+import { AlertTriangle, AudioLines, Gauge, Info, LoaderCircle, Radio, RefreshCw, Share2, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type PitStop = {
@@ -187,6 +187,7 @@ type RaceDriverSummary = {
   position: number;
   driver_number: number;
   driver_name: string;
+  team?: string;
   laps_completed?: number;
   total_time_seconds: number | null;
   driver_clean_race_time_seconds?: number;
@@ -638,6 +639,7 @@ export default function StrategyBuilder() {
     stops: PitStop[];
   } | null>(null);
   const sharedAutoLoadStarted = useRef(false);
+  const autoLoadAttempt = useRef("");
   const sharedReplayApplied = useRef(false);
   const sharedReplayDriverNumber = useRef<number | null>(null);
   const shareToastTimeout = useRef<number | null>(null);
@@ -890,6 +892,47 @@ export default function StrategyBuilder() {
       .sort((a, b) => (a.finish_position ?? 999) - (b.finish_position ?? 999));
   }, [sessionMeta]);
 
+  const driverSelectOptions = useMemo(() => {
+    const summaries = sessionMeta?.race_summary ?? [];
+    return availableDrivers
+      .map((rosterDriver, index) => {
+        const driverNumber = Number(rosterDriver.number);
+        const driverMeta = sessionMeta?.drivers?.[String(driverNumber)];
+        const summary = summaries.find((entry) => Number(entry.driver_number) === driverNumber);
+        const status = String(summary?.status ?? driverMeta?.status ?? "").trim().toUpperCase();
+        const isDnf = Boolean(
+          summary?.is_dnf
+          || driverMeta?.is_dnf
+          || ["DNF", "RETIRED", "DISQUALIFIED", "WITHDRAWN"].includes(status),
+        );
+        const rawPosition = summary?.position ?? driverMeta?.finish_position;
+        const parsedPosition = Number(rawPosition);
+        const finishPosition = Number.isFinite(parsedPosition) && parsedPosition > 0
+          ? parsedPosition
+          : null;
+        const team = driverMeta?.team_name?.trim() || summary?.team?.trim() || rosterDriver.team.trim();
+        const dnfLap = summary?.dnf_lap ?? driverMeta?.dnf_lap ?? null;
+        return {
+          ...rosterDriver,
+          driverNumber,
+          team,
+          finishPosition,
+          isDnf,
+          dnfLap,
+          index,
+        };
+      })
+      .sort((left, right) => {
+        if (left.isDnf !== right.isDnf) return left.isDnf ? 1 : -1;
+        if (left.finishPosition != null && right.finishPosition != null) {
+          return left.finishPosition - right.finishPosition || left.index - right.index;
+        }
+        if (left.finishPosition != null) return -1;
+        if (right.finishPosition != null) return 1;
+        return left.index - right.index;
+      });
+  }, [availableDrivers, sessionMeta]);
+
   const selectedDriver = driverOptions.find((driver) => driver.driver_number === selectedDriverNumber)
     ?? driverOptions[0]
     ?? (() => {
@@ -935,9 +978,10 @@ export default function StrategyBuilder() {
     () => sessionMeta?.race_summary?.find((driver) => Number(driver.driver_number) === Number(selectedDriverNumber)) ?? null,
     [sessionMeta, selectedDriverNumber]
   );
+  const selectedDriverOption = driverSelectOptions.find((driver) => driver.driverNumber === selectedDriverNumber);
   const driverActualTotalTimeSeconds = selectedRaceSummary?.driver_clean_race_time_seconds ?? selectedRaceSummary?.total_time_seconds ?? selectedDriver?.total_time_seconds ?? sessionMeta?.driver_actual_time_seconds ?? sessionMeta?.target_driver_total_time_seconds ?? sessionMeta?.actual_total_time_seconds ?? null;
-  const selectedDriverIsDnf = Boolean(selectedRaceSummary?.is_dnf ?? currentDriver?.is_dnf ?? sessionMeta?.target_driver_is_dnf);
-  const dnfLap = selectedRaceSummary?.dnf_lap ?? currentDriver?.dnf_lap ?? sessionMeta?.target_driver_dnf_lap ?? 1;
+  const selectedDriverIsDnf = Boolean(selectedRaceSummary?.is_dnf || currentDriver?.is_dnf || selectedDriverOption?.isDnf || sessionMeta?.target_driver_is_dnf);
+  const dnfLap = selectedRaceSummary?.dnf_lap ?? currentDriver?.dnf_lap ?? selectedDriverOption?.dnfLap ?? sessionMeta?.target_driver_dnf_lap ?? 1;
   const replayUnavailable = selectedDriverIsDnf || driverActualTotalTimeSeconds == null || !Number.isFinite(Number(driverActualTotalTimeSeconds)) || Number(driverActualTotalTimeSeconds) <= 0;
 
   const actualStrategySummary = useMemo(() => {
@@ -1089,18 +1133,25 @@ export default function StrategyBuilder() {
     || sessionMeta?.surface_state?.some((state) => ["DAMP", "WET"].includes(String(state).toUpperCase()))
     || sessionMeta?.driver_actual_strategy?.some((stint) => ["INTERMEDIATE", "WET"].includes(stint.compound.toUpperCase()))
   );
-  const dryCompoundRuleOk = useMemo(() => {
-    if (isWetSession) return true;
-    const compoundsUsed = new Set([startingCompound, ...pitStops.map((stop) => stop.compound)]);
-    if ([...compoundsUsed].some((compound) => compound === "INTERMEDIATE" || compound === "WET")) return true;
-    return [...compoundsUsed].filter((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound)).length >= 2;
-  }, [isWetSession, pitStops, startingCompound]);
+  const raceHadWetTyreStints = Boolean(
+    sessionMeta?.race_summary?.some((driver) =>
+      driver.strategy?.stints?.some((stint) => ["INTERMEDIATE", "WET"].includes(stint.compound.toUpperCase()))
+    )
+    || sessionMeta?.driver_actual_strategy?.some((stint) => ["INTERMEDIATE", "WET"].includes(stint.compound.toUpperCase()))
+  );
+  const strategyCompounds = [startingCompound, ...orderedPitStops.map((stop) => stop.compound)];
+  const usesWetCompound = strategyCompounds.some((compound) => ["INTERMEDIATE", "WET"].includes(compound));
+  const strategyUsesOnlyDryCompounds = strategyCompounds.every((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound));
+  const distinctDryCompoundCount = new Set(strategyCompounds.filter((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound))).size;
+  const dryCompoundRuleWarning = Boolean(sessionMeta)
+    && !raceHadWetTyreStints
+    && !usesWetCompound
+    && strategyUsesOnlyDryCompounds
+    && distinctDryCompoundCount < 2;
   const hardSetCount = useMemo(() => [startingCompound, ...pitStops.map((stop) => stop.compound)].filter((compound) => compound === "HARD").length, [pitStops, startingCompound]);
-  const dryComplianceWarning = !dryCompoundRuleOk
-    ? "At least two distinct dry compounds required in dry races."
-    : hardSetCount > 2
-      ? `Uses >2 HARD stints (${hardSetCount} total; requires scrubbed set or pit-lane drive-through).`
-      : null;
+  const hardSetWarning = hardSetCount > 2
+    ? `Uses >2 HARD stints (${hardSetCount} total; requires scrubbed set or pit-lane drive-through).`
+    : null;
 
   const stintTimeline = useMemo(() => {
     const segments: Array<{ label: Compound; start: number; end: number; laps: number }> = [];
@@ -1142,12 +1193,7 @@ export default function StrategyBuilder() {
   };
 
   const canRemovePitStop = (index: number) => {
-    const remainingStops = orderedPitStops.filter((_, stopIndex) => stopIndex !== index);
-    const compoundsInStrategy = new Set<Compound>([
-      startingCompound,
-      ...remainingStops.map((stop) => stop.compound),
-    ]);
-    return compoundsInStrategy.size >= 2;
+    return index >= 0 && index < orderedPitStops.length;
   };
 
   const removePitStop = (index: number) => {
@@ -1432,6 +1478,43 @@ export default function StrategyBuilder() {
   };
 
   useEffect(() => {
+    if (
+      sharedStrategy.current
+      || !stagedGrandPrixIsReady
+      || !stagedDriver
+      || !availableDrivers.length
+      || isLoading
+    ) return;
+
+    const selectedDriver = availableDrivers.find((entry) => Number(entry.number) === stagedDriver);
+    if (!selectedDriver) return;
+    const loadedGrandPrix = String(
+      sessionMeta?.grand_prix ?? sessionMeta?.race_name ?? sessionMeta?.circuit ?? "",
+    ).trim().toLowerCase();
+    const requestedGrandPrix = stagedGrandPrix.trim().toLowerCase();
+    if (
+      sessionMeta
+      && Number(sessionMeta.year) === stagedYear
+      && loadedGrandPrix === requestedGrandPrix
+      && Number(sessionMeta.target_driver_number) === stagedDriver
+    ) return;
+
+    const attemptKey = `${stagedYear}|${stagedGrandPrixKey}|${stagedDriver}`;
+    if (autoLoadAttempt.current === attemptKey) return;
+    autoLoadAttempt.current = attemptKey;
+    void handleLoadSession();
+  }, [
+    availableDrivers,
+    isLoading,
+    sessionMeta,
+    stagedDriver,
+    stagedGrandPrix,
+    stagedGrandPrixIsReady,
+    stagedGrandPrixKey,
+    stagedYear,
+  ]);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const year = Number(params.get("year"));
     const grandPrix = params.get("gp")?.trim();
@@ -1551,30 +1634,65 @@ export default function StrategyBuilder() {
     }
   };
 
-  const applyPreset = (preset: "real" | "undercut" | "overcut" | "gamble") => {
-    invalidateSimulation();
-    setError(null);
+  type StrategyPreset = "real" | "undercut" | "overcut" | "gamble";
+  const getPresetStrategy = (preset: StrategyPreset) => {
     const actual = selectedRaceSummary?.strategy;
     const actualCompound = compounds.find((compound) => compound === actual?.stints?.[0]?.compound?.toUpperCase());
-    const actualStops = (actual?.pit_stops ?? [])
+    let actualStops = (actual?.pit_stops ?? [])
       .map((stop) => ({
         lap: Number(stop.lap),
         compound: compounds.find((compound) => compound === stop.compound.toUpperCase()),
       }))
       .filter((stop): stop is PitStop => Number.isFinite(stop.lap) && Boolean(stop.compound));
+    if (!actualStops.length && actual?.stints && actual.stints.length > 1) {
+      actualStops = actual.stints.slice(0, -1).flatMap((stint, index) => {
+        const compound = compounds.find((option) => option === actual.stints?.[index + 1]?.compound.toUpperCase());
+        return compound ? [{ lap: Number(stint.end_lap), compound }] : [];
+      });
+    }
+
     if (preset === "real") {
-      if (actualCompound) setStartingCompound(actualCompound);
-      setPitStops(normalizePitStops(actualStops, totalLaps));
-      return;
+      return {
+        startingCompound: actualCompound ?? startingCompound,
+        pitStops: normalizePitStops(actualStops, totalLaps),
+      };
     }
     if (preset === "gamble") {
-      setStartingCompound("MEDIUM");
-      setPitStops(normalizePitStops([{ lap: Math.max(2, Math.floor(totalLaps * 0.52)), compound: "HARD" }], totalLaps));
-      return;
+      return {
+        startingCompound: "MEDIUM" as Compound,
+        pitStops: normalizePitStops([{ lap: Math.max(2, Math.floor(totalLaps * 0.52)), compound: "HARD" }], totalLaps),
+      };
     }
+    if (!actualStops.length) return null;
     const offset = preset === "undercut" ? -2 : 3;
     const stops = actualStops.map((stop) => ({ ...stop, lap: stop.lap + offset }));
-    setPitStops(normalizePitStops(stops, totalLaps));
+    return {
+      startingCompound: actualCompound ?? startingCompound,
+      pitStops: normalizePitStops(stops, totalLaps),
+    };
+  };
+
+  const isPresetActive = (preset: StrategyPreset) => {
+    const plan = getPresetStrategy(preset);
+    return Boolean(
+      sessionMeta
+      && plan
+      && startingCompound === plan.startingCompound
+      && orderedPitStops.length === plan.pitStops.length
+      && orderedPitStops.every(
+        (stop, index) => stop.lap === plan.pitStops[index]?.lap
+          && stop.compound === plan.pitStops[index]?.compound,
+      ),
+    );
+  };
+
+  const applyPreset = (preset: StrategyPreset) => {
+    const plan = getPresetStrategy(preset);
+    if (!plan) return;
+    invalidateSimulation();
+    setError(null);
+    setStartingCompound(plan.startingCompound);
+    setPitStops(plan.pitStops);
   };
 
   const handleShareCall = async () => {
@@ -1693,14 +1811,15 @@ export default function StrategyBuilder() {
 
   return (
     <div className="space-y-3 text-slate-100">
-      <header className="sticky top-0 z-30 -mx-3 flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8 min-[960px]:flex-nowrap min-[960px]:gap-1">
+      <header className="sticky top-0 z-30 -mx-3 flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8 min-[1024px]:flex-nowrap min-[1024px]:gap-1">
         <div className="flex min-w-max items-center gap-1.5 font-mono text-[11px] font-black tracking-[0.14em] text-white">
           <span className="h-5 w-1 rounded-full" style={{ backgroundColor: teamColor.primary }} />
           PITWALL <span style={{ color: teamColor.primary }}>AI</span>
         </div>
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 min-[960px]:flex-nowrap min-[960px]:justify-center">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 min-[1024px]:flex-nowrap min-[1024px]:justify-center">
           <label className="sr-only" htmlFor="command-year">Year</label>
           <select id="command-year" value={stagedYear} disabled={isLoading} onChange={(e) => {
+            autoLoadAttempt.current = "";
             invalidateSimulation(true);
             setAvailableGps([]);
             setAvailableDrivers([]);
@@ -1717,6 +1836,7 @@ export default function StrategyBuilder() {
           <select id="command-gp" value={stagedGrandPrixKey} disabled={isLoading || availableGps.length === 0} onChange={(e) => {
             const selected = availableGps.find((gp) => gp.key === e.target.value);
             if (!selected) return;
+            autoLoadAttempt.current = "";
             setStagedGrandPrixKey(selected.key);
             setStagedGrandPrix(selected.value);
             invalidateSimulation(true);
@@ -1725,25 +1845,41 @@ export default function StrategyBuilder() {
             setSelectedDriverNumber(0);
             setSessionMeta(null);
             setPitStops([]);
-          }} className="command-select w-[145px] min-w-0 flex-1 px-1.5 pr-7 sm:flex-none">
+          }} title={stagedGrandPrix} className="command-select w-[145px] min-w-0 flex-1 px-1.5 pr-7 min-[1024px]:w-[220px] min-[1024px]:min-w-[220px] min-[1024px]:flex-none">
             {availableGps.map((gp) => <option key={gp.key} value={gp.key}>{gp.label}</option>)}
           </select>
           <label className="sr-only" htmlFor="command-driver">Driver</label>
           <select id="command-driver" value={availableDrivers.find((driver) => Number(driver.number) === stagedDriver)?.code ?? ""} disabled={isLoading || availableDrivers.length === 0} onChange={(e) => {
-            const driver = availableDrivers.find((entry) => entry.code === e.target.value);
+            const driver = driverSelectOptions.find((entry) => entry.code === e.target.value);
             if (driver) {
+              autoLoadAttempt.current = "";
               invalidateSimulation(true);
-              setStagedDriver(Number(driver.number));
+              setStagedDriver(driver.driverNumber);
+              setSelectedDriverNumber(driver.driverNumber);
             }
-          }} className="command-select w-[138px] min-w-0 flex-1 px-1.5 pr-7 sm:flex-none">
-            {availableDrivers.map((driver) => <option key={driver.code} value={driver.code}>{driver.code} · #{driver.number}</option>)}
+          }} className="command-select w-[138px] min-w-0 flex-1 px-1.5 pr-7 min-[1024px]:w-[210px] min-[1024px]:min-w-[210px] min-[1024px]:flex-none">
+            {driverSelectOptions.map((driver) => (
+              <option key={driver.code} value={driver.code}>
+                {driver.isDnf ? "DNF" : driver.finishPosition != null ? `P${driver.finishPosition}` : "—"} · {driver.code} #{driver.number}{driver.team ? ` · ${driver.team}` : ""}
+              </option>
+            ))}
           </select>
-          <button type="button" onClick={handleLoadSession} disabled={isLoading || !stagedGrandPrixIsReady || availableDrivers.length === 0 || !stagedDriver} className="command-button" style={{ borderColor: `${teamColor.primary}66`, color: teamColor.text }}>
-            {isLoading ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : null}
-            {isLoading ? "Loading" : "Load session"}
+          <button
+            type="button"
+            aria-label={sessionLoadError ? "Retry loading session" : "Reload selected session"}
+            title={sessionLoadError ? "Retry loading session" : "Reload selected session"}
+            onClick={() => {
+              autoLoadAttempt.current = `${stagedYear}|${stagedGrandPrixKey}|${stagedDriver}`;
+              void handleLoadSession();
+            }}
+            disabled={isLoading || !stagedGrandPrixIsReady || driverSelectOptions.length === 0 || !stagedDriver}
+            className={`command-button inline-flex h-8 w-8 shrink-0 items-center justify-center p-0 ${sessionLoadError ? "border-amber-400/50 text-amber-200" : ""}`}
+            style={{ borderColor: sessionLoadError ? undefined : `${teamColor.primary}66`, color: sessionLoadError ? undefined : teamColor.text }}
+          >
+            {isLoading ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
           </button>
         </div>
-        <div className="ml-auto flex items-center gap-1 min-[960px]:shrink-0">
+        <div className="ml-auto flex items-center gap-1 min-[1024px]:shrink-0">
           <button type="button" onClick={() => setShowModelInfo(true)} className="command-button" aria-label="Model information"><Info className="h-3.5 w-3.5" /><span className="hidden sm:inline">Model Info</span></button>
           <button type="button" onClick={handleShareCall} className="command-button"><Share2 className="h-3.5 w-3.5" /><span className="hidden sm:inline">Share Call</span></button>
         </div>
@@ -1796,6 +1932,7 @@ export default function StrategyBuilder() {
             <label className="block font-mono text-xs font-medium uppercase tracking-[0.18em] text-neutral-400">
               Year
               <select value={stagedYear} disabled={isLoading} onChange={(e) => {
+                autoLoadAttempt.current = "";
                 invalidateSimulation(true);
                 setAvailableGps([]);
                 setAvailableDrivers([]);
@@ -1815,6 +1952,7 @@ export default function StrategyBuilder() {
               <select value={stagedGrandPrixKey} disabled={isLoading || availableGps.length === 0} onChange={(e) => {
                 const selected = availableGps.find((gp) => gp.key === e.target.value);
                 if (!selected) return;
+                autoLoadAttempt.current = "";
                 setStagedGrandPrixKey(selected.key);
                 setStagedGrandPrix(selected.value);
                 invalidateSimulation(true);
@@ -1836,26 +1974,25 @@ export default function StrategyBuilder() {
                 value={availableDrivers.find((driver) => Number(driver.number) === stagedDriver)?.code ?? ""}
                 disabled={isLoading || availableDrivers.length === 0}
                 onChange={(e) => {
-                  const driver = availableDrivers.find((entry) => entry.code === e.target.value);
+                  const driver = driverSelectOptions.find((entry) => entry.code === e.target.value);
                   if (driver) {
+                    autoLoadAttempt.current = "";
                     invalidateSimulation(true);
-                    setStagedDriver(Number(driver.number));
+                    setStagedDriver(driver.driverNumber);
+                    setSelectedDriverNumber(driver.driverNumber);
                   }
                 }}
                 className="mt-2 w-full rounded-xl border border-[#22222C] bg-[#08080A] px-3 py-2.5 text-sm text-white outline-none transition focus:ring-0 disabled:cursor-wait disabled:opacity-60"
                 style={{ borderColor: `${teamColor.border}88`, boxShadow: `0 0 0 1px ${teamColor.border}20` }}
               >
-                {availableDrivers
-                  .filter((driver) => Boolean(driver?.code?.trim() && driver?.name?.trim() && driver?.number?.trim()))
-                  .map((driver) => <option key={driver.code} value={driver.code}>{driver.name} ({driver.code} #{driver.number})</option>)}
+                {driverSelectOptions.map((driver) => (
+                  <option key={driver.code} value={driver.code}>
+                    {driver.isDnf ? "DNF" : driver.finishPosition != null ? `P${driver.finishPosition}` : "—"} · {driver.code} #{driver.number}{driver.team ? ` · ${driver.team}` : ""}
+                  </option>
+                ))}
               </select>
             </label>
           </div>
-
-          <button type="button" onClick={handleLoadSession} disabled={isLoading || !stagedGrandPrixIsReady || availableDrivers.length === 0 || !stagedDriver} className="flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-3 font-mono text-[10px] font-bold uppercase tracking-[0.22em] text-white transition disabled:cursor-not-allowed disabled:opacity-50" style={{ borderColor: `${teamColor.border}99`, backgroundColor: teamColor.glow, boxShadow: `0 0 18px ${teamColor.glow}` }}>
-            {isLoading ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Zap className="h-4 w-4" aria-hidden="true" />}
-            {isLoading ? "Loading session..." : "Load session"}
-          </button>
 
           {sessionLoadError ? (
             <div role="alert" className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-100">
@@ -1924,10 +2061,10 @@ export default function StrategyBuilder() {
                 <div className="text-[9px] uppercase tracking-[0.22em] text-[#FFD000]">FIA flag</div>
                 <div className="mt-1 font-mono text-[#FFD000]">{statusBadge}</div>
               </div>
-              {dryComplianceWarning ? (
+              {hardSetWarning ? (
                 <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-100">
                   <div className="text-[9px] uppercase tracking-[0.22em] text-amber-300">Compliance</div>
-                  <div className="mt-1 text-[11px]">⚠ {dryComplianceWarning}</div>
+                  <div className="mt-1 text-[11px]">⚠ {hardSetWarning}</div>
                 </div>
               ) : null}
             </div>
@@ -1947,9 +2084,30 @@ export default function StrategyBuilder() {
                 ["undercut", "Undercut (-2L)"],
                 ["overcut", "Overcut (+3L)"],
                 ["gamble", "1-Stop Gamble"],
-              ] as const).map(([preset, label]) => (
-                <button key={preset} type="button" onClick={() => applyPreset(preset)} disabled={!sessionMeta} className="rounded-full border border-white/[0.1] bg-[#1A202C] px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-wide text-slate-300 transition hover:border-white/25 hover:text-white disabled:opacity-40">{label}</button>
-              ))}
+              ] as const).map(([preset, label]) => {
+                const active = isPresetActive(preset);
+                const canApply = getPresetStrategy(preset) !== null;
+                const tooltip = preset === "real"
+                  ? "Restores the driver's executed strategy."
+                  : preset === "undercut"
+                    ? "Shifts executed pit stops 2 laps earlier from the real plan; repeated clicks do not stack."
+                    : preset === "overcut"
+                      ? "Shifts executed pit stops 3 laps later from the real plan; repeated clicks do not stack."
+                      : "Replaces the executed plan with a one-stop MEDIUM-to-HARD strategy at 52% of race distance.";
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    aria-pressed={active}
+                    title={tooltip}
+                    onClick={() => applyPreset(preset)}
+                    disabled={!sessionMeta || !canApply}
+                    className={`rounded-full border px-2.5 py-1.5 font-mono text-[9px] uppercase tracking-wide transition disabled:opacity-40 ${active ? "border-emerald-400/50 bg-emerald-400/10 text-emerald-200" : "border-white/[0.1] bg-[#1A202C] text-slate-300 hover:border-white/25 hover:text-white"}`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
             <div className="mb-4">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -2051,14 +2209,18 @@ export default function StrategyBuilder() {
             <div className="mt-3 grid gap-2 sm:grid-cols-2">
               {stintTimeline.map((segment, index) => {
                 const life = compoundLives[segment.label];
-                const pastCliff = life !== undefined && segment.laps > life.maxUsefulLife;
+                const lapsOverUsefulLife = life ? Math.max(0, segment.laps - life.maxUsefulLife) : 0;
+                const pastCliff = lapsOverUsefulLife > 0;
                 return (
-                  <div key={`stint-life-${segment.start}-${index}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1F1F28] bg-[#121217] px-3 py-2 text-[9px] font-mono uppercase">
+                  <div
+                    key={`stint-life-${segment.start}-${index}`}
+                    className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[9px] font-mono uppercase ${pastCliff ? lapsOverUsefulLife >= 4 ? "border-rose-500/60 bg-rose-500/[0.08]" : "border-amber-500/60 bg-amber-500/[0.06]" : "border-[#1F1F28] bg-[#121217]"}`}
+                  >
                     <span className="text-slate-300">Stint {index + 1} · {segment.label} · {segment.laps} laps ({(segment.laps * lapLengthKm).toFixed(1)} km)</span>
                     {pastCliff ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-amber-200">
+                      <span className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 ${lapsOverUsefulLife >= 4 ? "border-rose-400/40 bg-rose-400/10 text-rose-200" : "border-amber-500/30 bg-amber-500/10 text-amber-200"}`}>
                         <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                        Exceeds tyre cliff (after {life.maxUsefulLife} laps)
+                        TYRE CLIFF (+{lapsOverUsefulLife}L OVER)
                       </span>
                     ) : life ? (
                       <span className="text-slate-500">Useful life to {life.maxUsefulLife} laps</span>
@@ -2101,7 +2263,7 @@ export default function StrategyBuilder() {
                       <button
                         type="button"
                         aria-label={`Remove stop ${index + 1}`}
-                        title={canRemovePitStop(index) ? "Remove pit stop" : "Keep at least two distinct dry compounds in the strategy"}
+                        title="Remove pit stop"
                         disabled={!canRemovePitStop(index)}
                         onClick={() => removePitStop(index)}
                         className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-red-500/30 bg-red-500/5 text-red-300 transition hover:bg-red-500/15 disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-transparent disabled:text-slate-600"
@@ -2139,6 +2301,16 @@ export default function StrategyBuilder() {
           </div>
 
           </div>
+          {selectedDriverIsDnf ? (
+            <div role="status" className="shrink-0 rounded-lg border border-amber-400/35 bg-amber-400/[0.08] px-3 py-2 font-mono text-[10px] text-amber-200">
+              DNF · Retired on Lap {dnfLap}. Strategy replay is unavailable for this driver.
+            </div>
+          ) : null}
+          {dryCompoundRuleWarning ? (
+            <div role="status" className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 font-mono text-[10px] leading-5 text-amber-200">
+              FIA Rule Warning: Dry races require at least 2 different slick compounds (simulation still allowed for testing).
+            </div>
+          ) : null}
           <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable} className="flex w-full shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-3 text-[10px] font-bold uppercase tracking-[0.2em] text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-60" style={{ backgroundColor: teamColor.primary, borderColor: `${teamColor.primary}99` }}>
             {loading ? <><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" /> Simulating...</> : selectedDriverIsDnf ? "Driver Retired - Replay Unavailable" : replayUnavailable ? "Benchmark Unavailable" : "Simulate Race Strategy"}
           </button>
