@@ -8,6 +8,11 @@ type PitStop = {
   compound: Compound;
 };
 
+type SimulatedStrategy = {
+  startingCompound: Compound;
+  pitStops: PitStop[];
+};
+
 type ClassificationEntry = {
   position: number;
   actual_pos?: number;
@@ -74,6 +79,7 @@ type StrategyResult = {
   prob_gain_position?: number;
   position_distribution?: Record<string, number>;
   is_exact_benchmark?: boolean;
+  net_pit_loss_diff_seconds?: number;
   net_sc_vsc_pit_loss_diff_seconds?: number;
   lap_breakdown?: Array<{ pit_delta_seconds?: number }>;
   blocked_traffic_laps?: number;
@@ -592,6 +598,7 @@ export default function StrategyBuilder() {
   const [pitStops, setPitStops] = useState<PitStop[]>([]);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<StrategyResult | null>(null);
+  const [simulatedStrategy, setSimulatedStrategy] = useState<SimulatedStrategy | null>(null);
   const [radioMessage, setRadioMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedDriverNumber, setSelectedDriverNumber] = useState<number>(0);
@@ -682,16 +689,31 @@ export default function StrategyBuilder() {
     return () => { active = false; };
   }, []);
 
-  const invalidateSimulation = () => {
+  const invalidateSimulation = (clearResult = false) => {
     simulationRunId.current += 1;
     setLoading(false);
-    setResult(null);
     setRadioMessage(null);
+    if (clearResult) {
+      setResult(null);
+      setSimulatedStrategy(null);
+    }
   };
   const lapLengthKm = sessionMeta?.lap_length_km ?? 0;
   const totalDistanceKm = sessionMeta?.total_distance_km ?? totalLaps * lapLengthKm;
   const greenFlagPitLossSeconds = sessionMeta?.green_flag_pit_loss_seconds ?? 21.0;
   const orderedPitStops = useMemo(() => normalizePitStops(pitStops, totalLaps), [pitStops, totalLaps]);
+  const strategyChangedSinceSimulation = Boolean(
+    result
+    && simulatedStrategy
+    && (
+      simulatedStrategy.startingCompound !== startingCompound
+      || simulatedStrategy.pitStops.length !== orderedPitStops.length
+      || simulatedStrategy.pitStops.some(
+        (stop, index) => stop.lap !== orderedPitStops[index]?.lap
+          || stop.compound !== orderedPitStops[index]?.compound,
+      )
+    ),
+  );
   const compoundLives = useMemo(
     () => Object.fromEntries(compounds.flatMap((compound) => {
       const config = sessionMeta?.compound_config?.[compound];
@@ -1162,7 +1184,12 @@ export default function StrategyBuilder() {
       }
     } catch {
       if (requestId === simulationRunId.current) {
-        setRadioMessage(`Driver ${driverNumber}, this is the pit wall. We are staying on plan and pushing for the next window.`);
+        const driverName = String(
+          simulationContext.driver_name
+          || simulationContext.driver_code
+          || `Driver ${driverNumber}`,
+        );
+        setRadioMessage(`${driverName}, this is the pit wall. We are staying on plan and pushing for the next window.`);
       }
     }
   };
@@ -1174,7 +1201,6 @@ export default function StrategyBuilder() {
     const timeoutId = window.setTimeout(() => controller.abort(), 120_000);
     simulationRunId.current = requestId;
     setLoading(true);
-    setResult(null);
     setError(null);
     setRadioMessage(null);
     setBackendOffline(false);
@@ -1215,6 +1241,10 @@ export default function StrategyBuilder() {
         throw new Error("Simulation response did not include a valid delta.");
       }
       setResult({ ...data, total_net_delta: deltaSeconds, time_delta_seconds: deltaSeconds });
+      setSimulatedStrategy({
+        startingCompound,
+        pitStops: orderedPitStops.map((stop) => ({ ...stop })),
+      });
       const radioDelta = Number(data.delta_median ?? deltaSeconds);
       const confidenceBand = Number(data.confidence_band ?? 0);
       const actualStopCount = data.team_strategy?.strategy?.pit_stops?.length ?? 0;
@@ -1223,6 +1253,9 @@ export default function StrategyBuilder() {
       const netPitDelta = (data.lap_breakdown ?? []).reduce(
         (sum, lap) => sum + Number(lap.pit_delta_seconds ?? 0),
         0,
+      );
+      const radioDriver = availableDrivers.find(
+        (entry) => Number(entry.number) === selectedDriverNumber,
       );
       await fetchRadioMessage(
         selectedDriverNumber,
@@ -1236,7 +1269,11 @@ export default function StrategyBuilder() {
           tyre_cliff_compounds: data.tyre_cliff_compounds ?? [],
           total_cliff_penalty_seconds: data.total_cliff_penalty_seconds ?? 0,
           blocked_traffic_laps: data.blocked_traffic_laps ?? 0,
+          net_pit_loss_diff_seconds:
+            data.net_pit_loss_diff_seconds ?? data.net_sc_vsc_pit_loss_diff_seconds ?? 0,
           net_sc_vsc_pit_loss_diff_seconds: data.net_sc_vsc_pit_loss_diff_seconds ?? 0,
+          driver_name: radioDriver?.name || radioDriver?.code || selectedRaceSummary?.driver_name,
+          driver_code: radioDriver?.code,
           net_pit_lane_advantage_seconds:
             (hasRedFlag || skippedActualStop) && netPitDelta < -1
               ? Math.abs(netPitDelta)
@@ -1288,6 +1325,7 @@ export default function StrategyBuilder() {
     setLoadingRaceMeta(true);
     setSessionMeta(null);
     setResult(null);
+    setSimulatedStrategy(null);
     setRadioMessage(null);
     setError(null);
     setSessionLoadError(null);
@@ -1658,6 +1696,7 @@ export default function StrategyBuilder() {
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 min-[960px]:flex-nowrap min-[960px]:justify-center">
           <label className="sr-only" htmlFor="command-year">Year</label>
           <select id="command-year" value={stagedYear} disabled={isLoading} onChange={(e) => {
+            invalidateSimulation(true);
             setAvailableGps([]);
             setAvailableDrivers([]);
             setSessionMeta(null);
@@ -1675,11 +1714,11 @@ export default function StrategyBuilder() {
             if (!selected) return;
             setStagedGrandPrixKey(selected.key);
             setStagedGrandPrix(selected.value);
+            invalidateSimulation(true);
             setAvailableDrivers([]);
             setStagedDriver(0);
             setSelectedDriverNumber(0);
             setSessionMeta(null);
-            setResult(null);
             setPitStops([]);
           }} className="command-select w-[145px] min-w-0 flex-1 px-1.5 pr-7 sm:flex-none">
             {availableGps.map((gp) => <option key={gp.key} value={gp.key}>{gp.label}</option>)}
@@ -1687,7 +1726,10 @@ export default function StrategyBuilder() {
           <label className="sr-only" htmlFor="command-driver">Driver</label>
           <select id="command-driver" value={availableDrivers.find((driver) => Number(driver.number) === stagedDriver)?.code ?? ""} disabled={isLoading || availableDrivers.length === 0} onChange={(e) => {
             const driver = availableDrivers.find((entry) => entry.code === e.target.value);
-            if (driver) setStagedDriver(Number(driver.number));
+            if (driver) {
+              invalidateSimulation(true);
+              setStagedDriver(Number(driver.number));
+            }
           }} className="command-select w-[138px] min-w-0 flex-1 px-1.5 pr-7 sm:flex-none">
             {availableDrivers.map((driver) => <option key={driver.code} value={driver.code}>{driver.code} · #{driver.number}</option>)}
           </select>
@@ -1749,6 +1791,7 @@ export default function StrategyBuilder() {
             <label className="block font-mono text-xs font-medium uppercase tracking-[0.18em] text-neutral-400">
               Year
               <select value={stagedYear} disabled={isLoading} onChange={(e) => {
+                invalidateSimulation(true);
                 setAvailableGps([]);
                 setAvailableDrivers([]);
                 setSessionMeta(null);
@@ -1769,11 +1812,11 @@ export default function StrategyBuilder() {
                 if (!selected) return;
                 setStagedGrandPrixKey(selected.key);
                 setStagedGrandPrix(selected.value);
+                invalidateSimulation(true);
                 setAvailableDrivers([]);
                 setStagedDriver(0);
                 setSelectedDriverNumber(0);
                 setSessionMeta(null);
-                setResult(null);
                 setPitStops([]);
               }} className="mt-2 w-full rounded-xl border border-[#22222C] bg-[#08080A] px-3 py-2.5 text-sm text-white outline-none transition focus:ring-0 disabled:cursor-wait disabled:opacity-60" style={{ borderColor: `${teamColor.border}88`, boxShadow: `0 0 0 1px ${teamColor.border}20` }}>
                 {availableGps
@@ -1789,7 +1832,10 @@ export default function StrategyBuilder() {
                 disabled={isLoading || availableDrivers.length === 0}
                 onChange={(e) => {
                   const driver = availableDrivers.find((entry) => entry.code === e.target.value);
-                  if (driver) setStagedDriver(Number(driver.number));
+                  if (driver) {
+                    invalidateSimulation(true);
+                    setStagedDriver(Number(driver.number));
+                  }
                 }}
                 className="mt-2 w-full rounded-xl border border-[#22222C] bg-[#08080A] px-3 py-2.5 text-sm text-white outline-none transition focus:ring-0 disabled:cursor-wait disabled:opacity-60"
                 style={{ borderColor: `${teamColor.border}88`, boxShadow: `0 0 0 1px ${teamColor.border}20` }}
@@ -1954,37 +2000,64 @@ export default function StrategyBuilder() {
                 </div>
                 );
               })}
+            </div>
+            <div className="relative mt-1 h-[7px] overflow-hidden rounded-sm bg-[#252b35]" aria-label="Track status ribbon">
               {raceBriefingFlags
-                .filter((flag) => totalLaps > 0 && (flag.type === "SC" || flag.type === "VSC"))
+                .filter((flag) => totalLaps > 0 && flag.lap_start <= totalLaps && flag.type !== "RED")
                 .map((flag) => {
                   const greenFlagLoss = greenFlagPitLossSeconds;
-                  const lossMultiplier = flag.type === "SC" ? 0.52 : 0.62;
-                  const discountedPitLoss = Number.isFinite(flag.pit_loss)
-                    ? Number(flag.pit_loss)
-                    : greenFlagLoss * lossMultiplier;
+                  const lossMultiplier = flag.type === "SC"
+                    ? 0.52
+                    : flag.type === "VSC"
+                      ? 0.62
+                      : 1;
+                  const pitLossEstimate = greenFlagLoss * lossMultiplier;
+                  const flagName = flag.type === "SC"
+                    ? "Safety Car"
+                    : flag.type === "VSC"
+                      ? "Virtual Safety Car"
+                      : "Yellow Flag";
                   const period = formatLapRange(flag.lap_start, flag.lap_end);
-                  const flagName = flag.type === "SC" ? "Safety Car" : "Virtual Safety Car";
-                  const pitLossLabel = Number.isFinite(flag.pit_loss) ? "Pit loss" : "Estimated discounted pit loss";
+                  const colorClass = flag.type === "SC"
+                    ? "bg-amber-400"
+                    : flag.type === "VSC"
+                      ? "bg-sky-400"
+                      : "bg-yellow-300";
                   return (
                     <span
-                      key={`caution-band-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
-                      title={`${flagName} · ${period} · ${pitLossLabel}: ${discountedPitLoss.toFixed(1)}s (green flag: ${greenFlagLoss.toFixed(1)}s)`}
-                      aria-label={`${flagName}, ${period}, ${pitLossLabel.toLowerCase()} ${discountedPitLoss.toFixed(1)} seconds`}
-                      className={`pointer-events-auto absolute inset-y-0 z-10 border-x ${flag.type === "SC" ? "border-amber-300/50 bg-amber-300/15" : "border-sky-300/50 bg-sky-300/15"}`}
+                      key={`track-ribbon-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
+                      title={`${flagName} · ${period} · Pit-loss estimate: ${pitLossEstimate.toFixed(1)}s (green flag: ${greenFlagLoss.toFixed(1)}s)`}
+                      aria-label={`${flagName}, ${period}, estimated pit loss ${pitLossEstimate.toFixed(1)} seconds`}
+                      className={`absolute inset-y-0 ${colorClass}`}
                       style={{
                         left: `${((flag.lap_start - 1) / totalLaps) * 100}%`,
-                        width: `${((flag.lap_end - flag.lap_start + 1) / totalLaps) * 100}%`,
+                        width: `${((Math.min(flag.lap_end, totalLaps) - flag.lap_start + 1) / totalLaps) * 100}%`,
                       }}
                     />
                   );
                 })}
-              {(sessionMeta?.track_status_by_lap ?? []).map((status, index) => {
-                const normalized = String(status).toUpperCase();
-                if (!normalized.includes("RED") || totalLaps <= 0) return null;
-                return <span key={`flag-${index}`} title={`RED FLAG · L${index + 1}`} className="absolute top-0 z-10 h-full w-[2px] bg-red-400 shadow-[0_0_5px_rgba(248,113,113,.9)]" style={{ left: `${((index + 0.5) / totalLaps) * 100}%` }} />;
-              })}
+              {raceBriefingFlags
+                .filter((flag) => totalLaps > 0 && flag.type === "RED" && flag.lap_start <= totalLaps)
+                .map((flag) => (
+                  <span
+                    key={`track-ribbon-${flag.type}-${flag.lap_start}-${flag.lap_end}`}
+                    title={`Red Flag · ${formatLapRange(flag.lap_start, flag.lap_end)} · Pit-loss estimate: 0.0s`}
+                    aria-label={`Red Flag, ${formatLapRange(flag.lap_start, flag.lap_end)}, estimated pit loss 0 seconds`}
+                    className="absolute inset-y-0 bg-red-400"
+                    style={{
+                      left: `${((flag.lap_start - 1) / totalLaps) * 100}%`,
+                      width: `${((Math.min(flag.lap_end, totalLaps) - flag.lap_start + 1) / totalLaps) * 100}%`,
+                    }}
+                  />
+                ))}
             </div>
             <div className="mt-1 flex justify-between font-mono text-[8px] text-slate-600"><span>L1</span><span>L{totalLaps || "—"}</span></div>
+            <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[8px] uppercase tracking-[0.08em] text-slate-500" aria-label="Track status legend">
+              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-amber-400" />SC</span>
+              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-sky-400" />VSC</span>
+              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-yellow-300" />Yellow</span>
+              <span className="inline-flex items-center gap-1"><i className="h-1.5 w-2.5 rounded-sm bg-red-400" />Red</span>
+            </div>
             <div className="mt-3 grid gap-2 sm:grid-cols-2">
               {stintTimeline.map((segment, index) => {
                 const life = compoundLives[segment.label];
@@ -2082,7 +2155,12 @@ export default function StrategyBuilder() {
         </main>
 
         <aside className="flex flex-col gap-3 rounded-xl border border-white/[0.08] bg-[#131720] p-3 min-[900px]:col-start-2 min-[900px]:row-start-1 sm:p-4">
-          <div className="order-1 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-4" style={{ borderLeft: `3px solid ${teamColor.primary}`, boxShadow: `inset 0 1px 0 ${teamColor.glow}` }}>
+          {strategyChangedSinceSimulation ? (
+            <div role="status" className="order-0 rounded-lg border border-amber-400/30 bg-amber-400/[0.08] px-3 py-2 font-mono text-[10px] text-amber-200">
+              Strategy changed — click Simulate Race Strategy to update results.
+            </div>
+          ) : null}
+          <div className={`order-1 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-4 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`} style={{ borderLeft: `3px solid ${teamColor.primary}`, boxShadow: `inset 0 1px 0 ${teamColor.glow}` }}>
             <div className="mb-3 flex items-center justify-between gap-3">
               <div className="text-[10px] uppercase tracking-[0.26em] text-slate-400">Outcome</div>
               <div className={`rounded-full border px-2 py-1 text-[9px] uppercase tracking-[0.22em] ${isDeadHeat ? "border-slate-500/30 bg-slate-500/10 text-slate-200" : outcomeTone.badge}`}>
@@ -2143,7 +2221,7 @@ export default function StrategyBuilder() {
           </div>
 
           {result ? (
-            <div className="order-4 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3">
+            <div className={`order-4 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}>
               <div className="mb-2 text-[10px] uppercase tracking-[0.2em] text-slate-400">Traffic & pit loss</div>
               <div className="grid grid-cols-2 gap-2 font-mono text-[9px] uppercase tracking-[0.1em] sm:grid-cols-4">
                 <div className="rounded-lg border border-white/[0.07] bg-[#131720] p-2 text-slate-400">Traffic laps <b className="mt-1 block text-sm text-white tabular-nums">{result.laps_in_traffic ?? 0}</b></div>
@@ -2159,9 +2237,12 @@ export default function StrategyBuilder() {
           ) : null}
 
           {baselineClassificationWindow.length > 0 && simulatedClassificationWindow.length > 0 ? (
-            <div className="order-3 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3">
+            <div className={`order-3 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}>
               <div className="mb-3 flex items-center justify-between gap-2">
-                <div className="text-[10px] uppercase tracking-[0.26em] text-slate-400">Classification impact</div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-[0.26em] text-slate-400">Classification impact</div>
+                  <p className="mt-1 font-mono text-[9px] text-slate-500">Grid order uses the deterministic baseline; Monte Carlo median may differ by 0.1s.</p>
+                </div>
                 <button type="button" onClick={() => setExpandFullGrid((expanded) => !expanded)} className="font-mono text-[9px] uppercase tracking-[0.12em] text-slate-400 hover:text-white">{expandFullGrid ? "Collapse grid" : "Expand full grid"}</button>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
@@ -2177,7 +2258,7 @@ export default function StrategyBuilder() {
             </div>
           ) : null}
 
-          {result?.lap_series?.length ? <div className="order-2"><StrategyTelemetryChart result={result} accent={teamColor.primary} /></div> : null}
+          {result?.lap_series?.length ? <div className={`order-2 transition-opacity ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}><StrategyTelemetryChart result={result} accent={teamColor.primary} /></div> : null}
 
           {radioMessage ? (
             <div className="order-6 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3" style={{ borderLeft: `4px solid ${teamColor.primary}`, boxShadow: `inset 0 1px 0 ${teamColor.glow}` }}>
@@ -2201,7 +2282,7 @@ export default function StrategyBuilder() {
         </aside>
       </div>
       <footer className="pb-3 text-center font-mono text-[9px] tracking-wide text-slate-600">Unofficial fan-built strategy simulator. Not affiliated with Formula 1 or any F1 team.</footer>
-      <div className="fixed inset-x-0 bottom-0 z-40 flex items-center justify-between gap-3 border-t border-white/[0.1] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md md:hidden">
+      <div className={`fixed inset-x-0 bottom-0 z-40 flex items-center justify-between gap-3 border-t border-white/[0.1] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md transition-opacity md:hidden ${strategyChangedSinceSimulation ? "opacity-60" : ""}`}>
         <div className="min-w-0">
           <div className="font-mono text-[8px] uppercase tracking-[0.12em] text-slate-500">Latest delta · Predicted</div>
           <div className="font-mono text-sm font-bold tabular-nums">

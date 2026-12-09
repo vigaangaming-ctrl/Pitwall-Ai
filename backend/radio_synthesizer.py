@@ -12,9 +12,17 @@ SYSTEM_PROMPT = (
     "and explaining the tactical reason. "
     "The time delta is measured against the benchmark: negative values mean the car is quicker than the benchmark, "
     "positive values mean the car is slower than the benchmark. Deltas within 0.3 seconds are effectively level with the benchmark, not quicker or slower. "
+    "Address the driver by the supplied name or abbreviation, not by car number. "
     "Use the supplied simulation reasons (traffic, safety-car pit window, tyre cliff, and confidence) when available; "
     "when net_pit_lane_advantage_seconds is supplied, call it a net pit-lane advantage; never invent telemetry."
 )
+
+
+def _net_pit_loss_diff_seconds(context: dict[str, Any]) -> float:
+    value = context.get("net_pit_loss_diff_seconds")
+    if value is None:
+        value = context.get("net_sc_vsc_pit_loss_diff_seconds")
+    return float(value or 0.0)
 
 
 def _fallback_radio_message(
@@ -29,6 +37,11 @@ def _fallback_radio_message(
     reasons: list[str] = []
     is_exact_benchmark = bool(context.get("is_exact_benchmark"))
     is_dead_heat = abs_delta <= 0.3
+    driver_label = str(
+        context.get("driver_name")
+        or context.get("driver_code")
+        or f"Driver {driver_number}"
+    ).strip() or f"Driver {driver_number}"
 
     traffic_loss = float(context.get("time_lost_in_traffic") or 0.0)
     traffic_laps = int(context.get("laps_in_traffic") or 0)
@@ -39,20 +52,34 @@ def _fallback_radio_message(
             traffic_reason += f", with {blocked_laps} blocked {'lap' if blocked_laps == 1 else 'laps'}"
         reasons.append(traffic_reason)
 
-    sc_vsc_pit_diff = float(context.get("net_sc_vsc_pit_loss_diff_seconds") or 0.0)
+    net_pit_loss_diff = _net_pit_loss_diff_seconds(context)
     net_pit_lane_advantage = float(context.get("net_pit_lane_advantage_seconds") or 0.0)
     if net_pit_lane_advantage >= 1.0:
         reasons.append(
             f"net pit-lane advantage is {net_pit_lane_advantage:.1f} seconds versus the executed plan"
         )
-    elif abs(sc_vsc_pit_diff) >= 1.0:
-        if sc_vsc_pit_diff < 0:
-            reasons.append(
-                f"SC/VSC pit-loss advantage is {abs(sc_vsc_pit_diff):.1f} seconds versus the executed plan"
-            )
+    elif abs(net_pit_loss_diff) >= 1.0:
+        used_sc_vsc_window = any(
+            str(stop.get("track_status", "")).upper() in {"SC", "VSC"}
+            for stop in (context.get("pit_loss_applied") or [])
+            if isinstance(stop, dict)
+        )
+        if net_pit_loss_diff < 0:
+            if used_sc_vsc_window:
+                reason = (
+                    f"saved {abs(net_pit_loss_diff):.1f} seconds in total pit-lane loss "
+                    "through the SC/VSC pit window versus the executed plan"
+                )
+            else:
+                reason = (
+                    f"total pit-lane loss is {abs(net_pit_loss_diff):.1f} seconds lower "
+                    "than the executed plan"
+                )
+            reasons.append(reason)
         else:
             reasons.append(
-                f"SC/VSC pit-loss cost is {sc_vsc_pit_diff:.1f} seconds higher than the executed plan"
+                f"total simulated pit-lane loss is {net_pit_loss_diff:.1f} seconds "
+                "higher than the executed plan"
             )
 
     cliff_penalty = float(context.get("total_cliff_penalty_seconds") or 0.0)
@@ -108,7 +135,7 @@ def _fallback_radio_message(
 
     reason_text = "; ".join(reasons) or "the lap-by-lap model is holding the strategy on plan"
     return (
-        f"Driver {driver_number}, this is the pit wall: {pace_text}, with {reason_text}. "
+        f"{driver_label}, this is the pit wall: {pace_text}, with {reason_text}. "
         f"{verdict} Keep the clean line and protect the next strategic window."
     )
 
@@ -127,6 +154,7 @@ def generate_radio_message(
         or bool(context.get("is_exact_benchmark"))
         or abs(delta_seconds) <= 0.3
         or float(context.get("net_pit_lane_advantage_seconds") or 0.0) >= 1.0
+        or abs(_net_pit_loss_diff_seconds(context)) >= 1.0
     ):
         return _fallback_radio_message(
             driver_number,
@@ -142,6 +170,7 @@ def generate_radio_message(
             {
                 "role": "user",
                 "content": (
+                    f"Driver name or abbreviation: {context.get('driver_name') or context.get('driver_code') or f'Driver {driver_number}'}\n"
                     f"Driver number: {driver_number}\n"
                     f"Time delta versus Ferrari benchmark: {delta_seconds:.1f} seconds\n"
                     f"Negative is quicker than benchmark; positive is slower than benchmark.\n"
@@ -179,7 +208,7 @@ def generate_radio_message(
             phrase in lowered_message
             for phrase in ("safety car", "virtual safety car", "sc/vsc", "vsc", "sc pit")
         ) or bool(re.search(r"\bsc\b", lowered_message))
-        if abs(float(context.get("net_sc_vsc_pit_loss_diff_seconds") or 0.0)) < 1.0 and mentions_neutralization:
+        if abs(_net_pit_loss_diff_seconds(context)) < 1.0 and mentions_neutralization:
             return _fallback_radio_message(
                 driver_number,
                 delta_seconds,
@@ -227,4 +256,9 @@ def synthesize_radio_message(strategy_data: dict[str, str | float | int]) -> str
     driver_number = int(strategy_data.get("driver_number", 16))
     delta_seconds = float(strategy_data.get("time_delta_seconds", 0.0))
     blunder_avoided = bool(strategy_data.get("blunder_avoided", False))
-    return generate_radio_message(driver_number, delta_seconds, blunder_avoided)
+    return generate_radio_message(
+        driver_number,
+        delta_seconds,
+        blunder_avoided,
+        {"driver_name": str(strategy_data.get("driver_name") or "")},
+    )

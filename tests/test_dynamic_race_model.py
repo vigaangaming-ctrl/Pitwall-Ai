@@ -1788,8 +1788,8 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
     model = {
         "circuit": "Bahrain Grand Prix",
         "total_laps": 57,
-        "green_flag_pit_loss_seconds": 28.5,
-        "track_status_by_lap": ["GREEN"] * 57,
+        "green_flag_pit_loss_seconds": 30.0,
+        "track_status_by_lap": ["GREEN"] * 19 + ["VSC"] + ["GREEN"] * 37,
         "actual_total_time_seconds": 1020.0,
         "target_driver_total_time_seconds": 1020.0,
         "baseline_classification": baseline,
@@ -1807,7 +1807,13 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
                 "total_time_seconds": 1020.0,
                 "laps_completed": 57,
                 "incident_adjustment_seconds": 4.0,
-                "strategy": {"stints": [], "pit_stops": []},
+                "strategy": {
+                    "stints": [
+                        {"start_lap": 1, "end_lap": 30, "compound": "MEDIUM"},
+                        {"start_lap": 31, "end_lap": 57, "compound": "HARD"},
+                    ],
+                    "pit_stops": [{"lap": 30, "compound": "HARD"}],
+                },
                 "race_flags": [],
             }
         ],
@@ -1831,6 +1837,12 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
             "overtakes_blocked": 2,
             "pit_rejoin_traffic_cars": 3,
             "tyre_cliff_laps_hit": 3,
+            "pit_loss_applied": [{
+                "lap": 20,
+                "track_status": "VSC",
+                "green_flag_pit_loss_seconds": 30.0,
+                "pit_loss_seconds": 18.6,
+            }],
         }
 
     monkeypatch.setattr(backend_main, "simulate_race_strategy", simulate)
@@ -1854,16 +1866,23 @@ def test_simulation_endpoint_returns_reranked_classification(monkeypatch) -> Non
     assert simulated_order[1]["pos_change"] == 1
     assert simulated_order[2]["pos_change"] == -1
     assert response["total_net_delta"] == -15.0
-    assert response["track_status_by_lap"] == ["GREEN"] * 57
-    assert response["pit_loss_applied"] == []
+    assert response["track_status_by_lap"] == ["GREEN"] * 19 + ["VSC"] + ["GREEN"] * 37
+    assert response["pit_loss_applied"] == [{
+        "lap": 20,
+        "track_status": "VSC",
+        "green_flag_pit_loss_seconds": 30.0,
+        "pit_loss_seconds": 18.6,
+    }]
+    assert response["net_pit_loss_diff_seconds"] == pytest.approx(-11.4)
+    assert response["net_sc_vsc_pit_loss_diff_seconds"] == pytest.approx(18.6)
     assert response["time_delta_seconds"] == response["total_net_delta"]
     assert simulator_arguments["driver_actual_time_s"] == 1020.0
     assert simulator_arguments["total_laps_override"] == 55
     assert len(simulator_arguments["driver_lap_baseline"]) == 55
     assert simulator_arguments["served_incident_time_penalty"] == 4.0
     assert simulator_arguments["track_temp_c"] == 33.0
-    assert simulator_arguments["green_flag_pit_loss_seconds"] == 28.5
-    assert simulator_arguments["track_status_by_lap"] == ["GREEN"] * 57
+    assert simulator_arguments["green_flag_pit_loss_seconds"] == 30.0
+    assert simulator_arguments["track_status_by_lap"] == ["GREEN"] * 19 + ["VSC"] + ["GREEN"] * 37
     assert simulator_arguments["is_wet_track"] is True
     assert len(simulator_arguments["competitor_field"]) == 19
     assert len(simulator_arguments["rival_traffic_data"]["1"]["rival_cum_time"]) == 57
@@ -2766,6 +2785,40 @@ def test_generate_radio_message_uses_net_pit_lane_advantage_for_red_flag_saving(
 
     assert "net pit-lane advantage is 4.5 seconds" in message.lower()
     assert "sc/vsc pit-loss advantage" not in message.lower()
+
+
+def test_generate_radio_message_reports_vsc_pit_loss_savings_and_driver_name(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    message = generate_radio_message(
+        63,
+        2.0,
+        False,
+        {
+            "driver_name": "George Russell",
+            "net_pit_loss_diff_seconds": -11.4,
+            "net_sc_vsc_pit_loss_diff_seconds": 18.6,
+            "pit_loss_applied": [{"track_status": "VSC", "pit_loss_seconds": 18.6}],
+        },
+    )
+
+    assert "george russell" in message.lower()
+    assert "saved 11.4 seconds in total pit-lane loss through the sc/vsc pit window" in message.lower()
+    assert "higher than the executed plan" not in message.lower()
+    assert "driver 63" not in message.lower()
+
+    higher_cost_message = generate_radio_message(
+        63,
+        2.0,
+        False,
+        {
+            "driver_name": "George Russell",
+            "net_pit_loss_diff_seconds": 18.6,
+            "pit_loss_applied": [{"track_status": "VSC", "pit_loss_seconds": 18.6}],
+        },
+    )
+    assert "total simulated pit-lane loss is 18.6 seconds higher than the executed plan" in higher_cost_message.lower()
 
 
 def test_generate_radio_message_has_correct_tyre_cliff_grammar(monkeypatch) -> None:

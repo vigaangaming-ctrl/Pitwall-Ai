@@ -1220,13 +1220,25 @@ def simulate_strategy(payload: StrategySubmission) -> dict[str, Any]:
             0.0,
         )
     )
+    simulated_pit_stops = simulated_value.get("pit_loss_applied", []) or []
+    simulated_total_pit_loss = sum(
+        float(stop.get("pit_loss_seconds") or 0.0)
+        for stop in simulated_pit_stops
+    )
     simulated_sc_vsc_pit_loss = sum(
         float(stop.get("pit_loss_seconds") or 0.0)
-        for stop in simulated_value.get("pit_loss_applied", [])
+        for stop in simulated_pit_stops
         if str(stop.get("track_status", "")).upper() in {"SC", "VSC"}
     )
+    executed_pit_stops = actual_pit_stops
+    if not executed_pit_stops and len(actual_stints) > 1:
+        executed_pit_stops = [
+            {"lap": stint.get("end_lap")}
+            for stint in actual_stints[:-1]
+        ]
+    executed_total_pit_loss = 0.0
     actual_sc_vsc_pit_loss = 0.0
-    for stop in actual_pit_stops:
+    for stop in executed_pit_stops:
         try:
             stop_lap = int(stop.get("lap", 0))
         except (TypeError, ValueError):
@@ -1234,13 +1246,17 @@ def simulate_strategy(payload: StrategySubmission) -> dict[str, Any]:
         if not 1 <= stop_lap <= len(normalized_status_by_lap):
             continue
         stop_status = str(normalized_status_by_lap[stop_lap - 1]).upper()
+        stop_pit_loss = _pit_loss_for_lap(
+            stop_lap,
+            flag_windows,
+            base_pit_loss,
+            normalized_status_by_lap,
+        )
+        executed_total_pit_loss += stop_pit_loss
         if stop_status in {"SC", "VSC"}:
-            actual_sc_vsc_pit_loss += _pit_loss_for_lap(
-                stop_lap,
-                flag_windows,
-                base_pit_loss,
-                normalized_status_by_lap,
-            )
+            actual_sc_vsc_pit_loss += stop_pit_loss
+
+    net_pit_loss_diff_seconds = simulated_total_pit_loss - executed_total_pit_loss
     net_sc_vsc_pit_loss_diff_seconds = (
         simulated_sc_vsc_pit_loss - actual_sc_vsc_pit_loss
     )
@@ -1378,6 +1394,7 @@ def simulate_strategy(payload: StrategySubmission) -> dict[str, Any]:
         "original_team_strategy": driver_summary.get("strategy", {}),
         "planned_pit_stops": pit_plan,
         "is_exact_benchmark": monte_carlo["is_exact_benchmark"],
+        "net_pit_loss_diff_seconds": round(net_pit_loss_diff_seconds, 4),
         "net_sc_vsc_pit_loss_diff_seconds": round(net_sc_vsc_pit_loss_diff_seconds, 4),
         "blocked_traffic_laps": sum(
             1 for row in simulated_value.get("lap_breakdown", [])
