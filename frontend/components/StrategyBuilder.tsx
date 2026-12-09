@@ -170,6 +170,10 @@ function formatLapRange(start: number, end: number): string {
   return start === end ? `L${start}` : `L${start}–${end}`;
 }
 
+function normalizeApiErrorMessage(message: string): string {
+  return message.replace(/^\s*Value error,\s*/i, "").trim();
+}
+
 function formatTrackStatusLabel(flags: RaceFlagPeriod[]): string {
   if (!flags.length) return "Track Status: Full Green (No SC/VSC)";
   const summaries = flags.map((flag) => `${flag.type === "RED" ? "Red Flag" : flag.type} ${formatLapRange(flag.lap_start, flag.lap_end)}`);
@@ -368,14 +372,14 @@ function StrategyTelemetryChart({ result, accent }: { result: StrategyResult; ac
   const axisValues = [scaleMax, (scaleMax + scaleMin) / 2, scaleMin];
 
   return (
-    <section className="order-2 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3" aria-label="Strategy telemetry chart">
+    <section className="order-2 min-w-0 rounded-[18px] border border-white/[0.08] bg-[#0B0D11] p-3" aria-label="Strategy telemetry chart">
       <div className="mb-1 text-[10px] uppercase tracking-[0.22em] text-slate-400">
         Strategy telemetry · cumulative delta vs benchmark
       </div>
       <div className="mb-3 text-[9px] font-mono uppercase tracking-[0.12em] text-slate-500">
         250-rollout median and P10–P90 uncertainty band
       </div>
-      <svg viewBox="0 0 760 228" className="h-auto w-full overflow-visible" role="img" aria-label={`Cumulative strategy delta over ${lapCount} laps`}>
+      <svg viewBox="0 0 760 228" className="block h-auto w-full max-w-full overflow-hidden" role="img" aria-label={`Cumulative strategy delta over ${lapCount} laps`}>
         {axisValues.map((value, index) => (
           <g key={`axis-${index}`}>
             <line
@@ -1144,6 +1148,7 @@ export default function StrategyBuilder() {
   const strategyUsesOnlyDryCompounds = strategyCompounds.every((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound));
   const distinctDryCompoundCount = new Set(strategyCompounds.filter((compound) => ["SOFT", "MEDIUM", "HARD"].includes(compound))).size;
   const dryCompoundRuleWarning = Boolean(sessionMeta)
+    && !isWetSession
     && !raceHadWetTyreStints
     && !usesWetCompound
     && strategyUsesOnlyDryCompounds
@@ -1274,14 +1279,16 @@ export default function StrategyBuilder() {
         try {
           const payload = await response.json();
           const detail = payload?.detail;
-          if (typeof detail === "string") serverError = detail;
-          else if (Array.isArray(detail)) serverError = detail.map((item) => item?.msg || item?.loc?.join(".") || "Validation error").join("; ");
-          else if (payload?.message) serverError = payload.message;
+          if (typeof detail === "string") serverError = normalizeApiErrorMessage(detail);
+          else if (Array.isArray(detail)) serverError = detail
+            .map((item) => normalizeApiErrorMessage(item?.msg || item?.loc?.join(".") || "Validation error"))
+            .join("; ");
+          else if (payload?.message) serverError = normalizeApiErrorMessage(String(payload.message));
         } catch {
           const text = await response.text().catch(() => "");
           if (text) serverError = text;
         }
-        if (requestId === simulationRunId.current) setError(serverError);
+        if (requestId === simulationRunId.current) setError(normalizeApiErrorMessage(serverError));
         return;
       }
 
@@ -1811,12 +1818,12 @@ export default function StrategyBuilder() {
 
   return (
     <div className="space-y-3 text-slate-100">
-      <header className="sticky top-0 z-30 -mx-3 flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8 min-[1024px]:flex-nowrap min-[1024px]:gap-1">
-        <div className="flex min-w-max items-center gap-1.5 font-mono text-[11px] font-black tracking-[0.14em] text-white">
+      <header className="sticky top-0 z-30 -mx-3 flex flex-wrap items-start gap-2 border-b border-white/[0.08] bg-[#0B0D11]/95 px-3 py-2 backdrop-blur-md sm:-mx-5 sm:px-5 lg:-mx-8 lg:px-8 min-[1024px]:flex-nowrap min-[1024px]:items-center min-[1024px]:gap-1">
+        <div className="order-1 flex min-w-max items-center gap-1.5 font-mono text-[11px] font-black tracking-[0.14em] text-white min-[1024px]:order-1">
           <span className="h-5 w-1 rounded-full" style={{ backgroundColor: teamColor.primary }} />
           PITWALL <span style={{ color: teamColor.primary }}>AI</span>
         </div>
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1 min-[1024px]:flex-nowrap min-[1024px]:justify-center">
+        <div className="order-3 flex min-w-0 basis-full flex-1 flex-wrap items-center gap-1 min-[1024px]:order-2 min-[1024px]:basis-auto min-[1024px]:flex-nowrap min-[1024px]:justify-center">
           <label className="sr-only" htmlFor="command-year">Year</label>
           <select id="command-year" value={stagedYear} disabled={isLoading} onChange={(e) => {
             autoLoadAttempt.current = "";
@@ -1845,7 +1852,7 @@ export default function StrategyBuilder() {
             setSelectedDriverNumber(0);
             setSessionMeta(null);
             setPitStops([]);
-          }} title={stagedGrandPrix} className="command-select w-[145px] min-w-0 flex-1 px-1.5 pr-7 min-[1024px]:w-[220px] min-[1024px]:min-w-[220px] min-[1024px]:flex-none">
+          }} title={stagedGrandPrix} className="command-select w-[145px] min-w-[130px] flex-1 px-1.5 pr-7 min-[1024px]:min-w-[220px] min-[1024px]:flex-[1.15_1_0%]">
             {availableGps.map((gp) => <option key={gp.key} value={gp.key}>{gp.label}</option>)}
           </select>
           <label className="sr-only" htmlFor="command-driver">Driver</label>
@@ -1857,7 +1864,7 @@ export default function StrategyBuilder() {
               setStagedDriver(driver.driverNumber);
               setSelectedDriverNumber(driver.driverNumber);
             }
-          }} className="command-select w-[138px] min-w-0 flex-1 px-1.5 pr-7 min-[1024px]:w-[210px] min-[1024px]:min-w-[210px] min-[1024px]:flex-none">
+          }} title={driverSelectOptions.find((driver) => driver.driverNumber === stagedDriver)?.team} className="command-select w-[138px] min-w-[130px] flex-1 px-1.5 pr-7 min-[1024px]:min-w-[220px] min-[1024px]:flex-[1.3_1_0%]">
             {driverSelectOptions.map((driver) => (
               <option key={driver.code} value={driver.code}>
                 {driver.isDnf ? "DNF" : driver.finishPosition != null ? `P${driver.finishPosition}` : "—"} · {driver.code} #{driver.number}{driver.team ? ` · ${driver.team}` : ""}
@@ -1879,20 +1886,20 @@ export default function StrategyBuilder() {
             {isLoading ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
           </button>
         </div>
-        <div className="ml-auto flex items-center gap-1 min-[1024px]:shrink-0">
-          <button type="button" onClick={() => setShowModelInfo(true)} className="command-button" aria-label="Model information"><Info className="h-3.5 w-3.5" /><span className="hidden sm:inline">Model Info</span></button>
-          <button type="button" onClick={handleShareCall} className="command-button"><Share2 className="h-3.5 w-3.5" /><span className="hidden sm:inline">Share Call</span></button>
+        <div className="order-2 ml-auto flex items-center gap-1 min-[1024px]:order-3 min-[1024px]:shrink-0">
+          <button type="button" onClick={() => setShowModelInfo(true)} className="command-button px-1.5 min-[1280px]:px-2" aria-label="Model information" title="Model Info"><Info className="h-3.5 w-3.5" /><span className="hidden min-[1280px]:inline">Model Info</span></button>
+          <button type="button" onClick={handleShareCall} className="command-button px-1.5 min-[1280px]:px-2" aria-label="Share call" title="Share Call"><Share2 className="h-3.5 w-3.5" /><span className="hidden min-[1280px]:inline">Share Call</span></button>
         </div>
       </header>
 
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-y border-white/[0.07] bg-[#10141b] px-3 py-2 font-mono text-[9px] uppercase tracking-[0.12em] text-slate-400 sm:text-[10px]">
-        <span className="text-slate-200">{sessionMeta?.race_name ?? stagedGrandPrix ?? "No session loaded"}</span>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 border-y border-white/[0.07] bg-[#10141b] px-3 py-2 font-mono text-[9px] uppercase tracking-[0.12em] text-slate-400 sm:text-[10px]">
+        <span className="max-w-full break-words text-slate-200">{sessionMeta?.race_name ?? stagedGrandPrix ?? "No session loaded"}</span>
         <span>Air / Track <b className="text-slate-200">{sessionMeta?.weather_summary?.air_temp_c != null ? `${sessionMeta.weather_summary.air_temp_c.toFixed(0)}°` : "—"} / {sessionMeta?.weather_summary?.track_temp_c != null ? `${sessionMeta.weather_summary.track_temp_c.toFixed(0)}°C` : "—"}</b></span>
         <span>Humidity <b className="text-slate-200">{sessionMeta?.weather_summary?.humidity_pct != null ? `${sessionMeta.weather_summary.humidity_pct.toFixed(0)}%` : "—"}</b></span>
         <span>Laps / Distance <b className="text-slate-200 tabular-nums">{totalLaps || "—"} / {totalDistanceKm ? `${totalDistanceKm.toFixed(0)} km` : "—"}</b></span>
         <span>Base pit delta <b className="text-slate-200 tabular-nums">~{greenFlagPitLossSeconds.toFixed(1)}s</b></span>
-        <span className="flex basis-full flex-wrap gap-1 md:basis-auto">Executed <b className="font-normal normal-case tracking-normal text-slate-200">{actualStrategySummary}</b></span>
-        <span className="ml-auto flex items-center gap-2">
+        <span className="flex min-w-0 basis-full flex-wrap gap-1 break-words md:basis-auto">Executed <b className="font-normal normal-case tracking-normal text-slate-200">{actualStrategySummary}</b></span>
+        <span className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
           {(["SC", "VSC", "YELLOW"] as const).map((flag) => {
             const periods = raceBriefingFlags.filter((entry) => entry.type === flag);
             const lapSummary = periods.map((entry) => formatLapRange(entry.lap_start, entry.lap_end)).join(", ");
@@ -1926,7 +1933,7 @@ export default function StrategyBuilder() {
       {sessionLoadError ? <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"><span className="min-w-0 flex-1">{sessionLoadError}</span><button type="button" onClick={handleRetrySessionLoad} disabled={isLoading} className="rounded border border-amber-400/40 px-2 py-1 uppercase">Retry</button><button type="button" aria-label="Dismiss session error" onClick={() => setSessionLoadError(null)} className="rounded p-1 text-amber-100 hover:bg-amber-400/10"><X className="h-4 w-4" /></button></div> : null}
       {shareToast ? <div role="status" className="fixed right-4 top-16 z-50 rounded-lg border border-emerald-400/30 bg-[#131720] px-4 py-2 text-xs text-emerald-200 shadow-xl">LINK COPIED</div> : null}
 
-      <div className="grid gap-3 min-[900px]:grid-cols-[minmax(0,40fr)_minmax(0,60fr)] min-[900px]:items-start">
+      <div className="grid min-w-0 gap-3 xl:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)] xl:items-start">
         <aside className="hidden">
           <div className="grid gap-3">
             <label className="block font-mono text-xs font-medium uppercase tracking-[0.18em] text-neutral-400">
@@ -2071,8 +2078,8 @@ export default function StrategyBuilder() {
           </div>
         </aside>
 
-        <main className="flex flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] bg-[#131720] p-3 min-[900px]:sticky min-[900px]:top-[116px] min-[900px]:col-start-1 min-[900px]:row-start-1 min-[900px]:max-h-[calc(100vh-132px)] sm:p-4">
-          <div className="min-w-0 space-y-3 min-[900px]:min-h-0 min-[900px]:flex-1 min-[900px]:overflow-y-auto min-[900px]:pr-1 pitwall-scrollbar">
+        <main className="flex min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] bg-[#131720] p-3 sm:p-4 xl:sticky xl:top-[116px] xl:col-start-1 xl:row-start-1 xl:max-h-[calc(100vh-132px)]">
+          <div className="min-w-0 space-y-3 pitwall-scrollbar xl:min-h-0 xl:flex-1 xl:overflow-y-auto xl:pr-1">
           <div className="rounded-[18px] border border-[#1F1F28] bg-[#08080A] p-3">
             <div className="mb-3 flex items-center justify-between gap-3">
               <div><div className="text-[10px] uppercase tracking-[0.2em] text-slate-500">Strategy builder</div><div className="mt-1 font-mono text-sm font-bold text-white">{selectedDriver?.driver_name ?? "Select a driver"} <span className="text-slate-500">· {selectedTeamName}</span></div></div>
@@ -2206,7 +2213,7 @@ export default function StrategyBuilder() {
               </div>
               <span className="shrink-0">L{totalLaps || "—"}</span>
             </div>
-            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+            <div className={`mt-3 grid gap-2 ${stintTimeline.length >= 3 ? "md:grid-cols-3" : "md:grid-cols-2"}`}>
               {stintTimeline.map((segment, index) => {
                 const life = compoundLives[segment.label];
                 const lapsOverUsefulLife = life ? Math.max(0, segment.laps - life.maxUsefulLife) : 0;
@@ -2271,7 +2278,7 @@ export default function StrategyBuilder() {
                         <Trash2 className="h-4 w-4" aria-hidden="true" />
                       </button>
                     </div>
-                    <div className="mt-2.5 flex min-w-0 items-center gap-2">
+                    <div className="mt-2.5 flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
                       <div className="flex shrink-0 items-center gap-1 font-mono text-[10px] uppercase tracking-[0.08em] text-slate-300">
                         <span>Lap</span>
                         <button type="button" aria-label={`Move stop ${index + 1} earlier`} disabled={stop.lap <= minLap} onClick={() => updatePitStop(index, "lap", stop.lap - 1)} className="h-7 w-7 rounded-md border border-[#292933] bg-[#08080A] text-base text-white disabled:opacity-35">-</button>
@@ -2308,15 +2315,15 @@ export default function StrategyBuilder() {
           ) : null}
           {dryCompoundRuleWarning ? (
             <div role="status" className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2 font-mono text-[10px] leading-5 text-amber-200">
-              FIA Rule Warning: Dry races require at least 2 different slick compounds (simulation still allowed for testing).
+              FIA Rule: Dry races require at least 2 different slick compounds — switch a compound to simulate.
             </div>
           ) : null}
-          <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable} className="flex w-full shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-3 text-[10px] font-bold uppercase tracking-[0.2em] text-white shadow-lg transition disabled:cursor-not-allowed disabled:opacity-60" style={{ backgroundColor: teamColor.primary, borderColor: `${teamColor.primary}99` }}>
+          <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="flex w-full shrink-0 items-center justify-center gap-2 rounded-lg border px-4 py-3 text-[10px] font-bold uppercase tracking-[0.2em] text-white shadow-lg transition disabled:cursor-not-allowed disabled:border-slate-600 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary, borderColor: dryCompoundRuleWarning ? "#475569" : `${teamColor.primary}99` }}>
             {loading ? <><LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" /> Simulating...</> : selectedDriverIsDnf ? "Driver Retired - Replay Unavailable" : replayUnavailable ? "Benchmark Unavailable" : "Simulate Race Strategy"}
           </button>
         </main>
 
-        <aside className="flex flex-col gap-3 rounded-xl border border-white/[0.08] bg-[#131720] p-3 min-[900px]:col-start-2 min-[900px]:row-start-1 sm:p-4">
+        <aside className="pitwall-scrollbar flex min-w-0 flex-col gap-3 rounded-xl border border-white/[0.08] bg-[#131720] p-3 sm:p-4 xl:sticky xl:top-[116px] xl:col-start-2 xl:row-start-1 xl:max-h-[calc(100vh-132px)] xl:overflow-y-auto">
           {strategyChangedSinceSimulation ? (
             <div role="status" className="order-0 rounded-lg border border-amber-400/30 bg-amber-400/[0.08] px-3 py-2 font-mono text-[10px] text-amber-200">
               Strategy changed — click Simulate Race Strategy to update results.
@@ -2452,7 +2459,7 @@ export default function StrategyBuilder() {
             <span className="ml-2 text-slate-400">{simulatedTargetPosition ? `P${simulatedTargetPosition}` : "P—"}</span>
           </div>
         </div>
-        <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable} className="rounded-md px-4 py-2 font-mono text-[9px] font-bold uppercase tracking-[0.1em] text-white disabled:opacity-50" style={{ backgroundColor: teamColor.primary }}>Simulate</button>
+        <button type="button" onClick={handleSubmit} disabled={loading || replayUnavailable || dryCompoundRuleWarning} className="rounded-md px-4 py-2 font-mono text-[9px] font-bold uppercase tracking-[0.1em] text-white disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 disabled:opacity-60" style={{ backgroundColor: dryCompoundRuleWarning ? "#334155" : teamColor.primary }}>Simulate</button>
       </div>
       {showModelInfo ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowModelInfo(false); }}>
